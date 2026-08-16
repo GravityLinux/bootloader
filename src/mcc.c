@@ -20,7 +20,7 @@ static bool mcc_initialized = false;
 #define T6000_PLANE_STRIDE  0x40000
 #define T6000_GLOBAL_OFFSET 0x100000
 #define T6000_DCS_OFFSET    0x200000
-#define T6000_DCS_STRIDE    0x100000
+#define T6000_DCS_STRIDE    0x200000
 #define T6000_DCS_COUNT     4
 
 #define T6031_PLANE_OFFSET  0
@@ -29,7 +29,7 @@ static bool mcc_initialized = false;
 #define T6031_DCS_OFFSET    0x400000
 #define T6031_DCS_STRIDE    0x200000
 
-#define T8140_PLANE_STRIDE 0x40000
+#define T8142_DCS_OFFSET 0x1000000
 
 #define PLANE_TZ_MAX_REGS 4
 
@@ -81,14 +81,32 @@ struct tz_regs t6031_tz_regs = {
     .enable = 0x6e4,
 };
 
+struct tz_regs t604x_tz_regs = {
+    .count = 4,
+    .stride = 0x4,
+    .start = 0xaf0,
+    .end = 0xb00,
+    .enable = 0xb20,
+};
+
 #define PLANE_CACHE_ENABLE 0x1c00
 #define PLANE_CACHE_STATUS 0x1c04
+
+#define T6041_PLANE_CACHE_ENABLE 0x2800
+#define T6041_PLANE_CACHE_STATUS 0x2804
+
+#define T8142_CACHE_DISABLE           0x82c
+#define T8142_CACHE_STATUS_DATA_COUNT GENMASK(30, 24)
+#define T8142_CACHE_STATUS_TAG_COUNT  GENMASK(14, 8)
 
 #define T8103_CACHE_STATUS_DATA_COUNT GENMASK(14, 10)
 #define T8103_CACHE_STATUS_TAG_COUNT  GENMASK(9, 5)
 
 #define T6000_CACHE_STATUS_DATA_COUNT GENMASK(13, 9)
 #define T6000_CACHE_STATUS_TAG_COUNT  GENMASK(8, 4)
+
+#define T6041_CACHE_STATUS_DATA_COUNT GENMASK(28, 24)
+#define T6041_CACHE_STATUS_TAG_COUNT  GENMASK(12, 8)
 
 #define T6000_CACHE_WAYS        12
 #define T6000_CACHE_STATUS_MASK (T6000_CACHE_STATUS_DATA_COUNT | T6000_CACHE_STATUS_TAG_COUNT)
@@ -101,6 +119,18 @@ struct tz_regs t6031_tz_regs = {
 #define T6031_CACHE_STATUS_VAL                                                                     \
     (FIELD_PREP(T6000_CACHE_STATUS_DATA_COUNT, T6031_CACHE_WAYS) |                                 \
      FIELD_PREP(T6000_CACHE_STATUS_TAG_COUNT, T6031_CACHE_WAYS))
+
+#define T6041_CACHE_WAYS        12
+#define T6041_CACHE_STATUS_MASK (T6041_CACHE_STATUS_DATA_COUNT | T6041_CACHE_STATUS_TAG_COUNT)
+#define T6041_CACHE_STATUS_VAL                                                                     \
+    (FIELD_PREP(T6041_CACHE_STATUS_DATA_COUNT, T6041_CACHE_WAYS) |                                 \
+     FIELD_PREP(T6041_CACHE_STATUS_TAG_COUNT, T6041_CACHE_WAYS))
+
+#define T8142_CACHE_WAYS        16
+#define T8142_CACHE_STATUS_MASK (T8142_CACHE_STATUS_DATA_COUNT | T8142_CACHE_STATUS_TAG_COUNT)
+#define T8142_CACHE_STATUS_VAL                                                                     \
+    (FIELD_PREP(T8142_CACHE_STATUS_DATA_COUNT, T8142_CACHE_WAYS) |                                 \
+     FIELD_PREP(T8142_CACHE_STATUS_TAG_COUNT, T8142_CACHE_WAYS))
 
 #define T8103_CACHE_WAYS        16
 #define T8103_CACHE_STATUS_MASK (T8103_CACHE_STATUS_DATA_COUNT | T8103_CACHE_STATUS_TAG_COUNT)
@@ -143,6 +173,8 @@ struct mcc_regs {
     u64 dcs_stride;
     int dcs_count;
 
+    u32 cache_enable;
+    u32 cache_status;
     u32 cache_enable_val;
     int cache_ways;
     u32 cache_status_mask;
@@ -172,6 +204,53 @@ static int plane_poll32(int mcc, int plane, u64 offset, u32 mask, u32 target, u3
                   target, timeout);
 }
 
+static bool mcc_read_u32_or_u64(int node, const char *prop, u64 *out)
+{
+    u32 len;
+    const void *val = adt_getprop(adt, node, prop, &len);
+    if (!val || (len != sizeof(u32) && len != sizeof(u64)))
+        return false;
+
+    *out = 0;
+    memcpy(out, val, len);
+    return true;
+}
+
+static u32 mcc_read_plane_count(int node, u32 default_planes)
+{
+    u32 plane_count = 0;
+    int lock_node = adt_path_offset(adt, "/chosen/lock-regs/amcc");
+    if (lock_node >= 0 &&
+        ADT_GETPROP(adt, lock_node, "plane-count", &plane_count) == sizeof(plane_count) &&
+        plane_count)
+        return plane_count;
+
+    u32 plane_mask = 0;
+    if (ADT_GETPROP(adt, node, "amcc-plane-enable-mask", &plane_mask) == sizeof(plane_mask) &&
+        plane_mask) {
+        /* Avoid a libgcc popcount helper with -mgeneral-regs-only. */
+        while (plane_mask) {
+            plane_count++;
+            plane_mask &= plane_mask - 1;
+        }
+        return plane_count;
+    }
+
+    return default_planes;
+}
+
+static u64 mcc_read_plane_stride(u64 default_stride)
+{
+    u32 plane_stride = 0;
+    int lock_node = adt_path_offset(adt, "/chosen/lock-regs/amcc");
+    if (lock_node >= 0 &&
+        ADT_GETPROP(adt, lock_node, "plane-stride", &plane_stride) == sizeof(plane_stride) &&
+        plane_stride)
+        return plane_stride;
+
+    return default_stride;
+}
+
 int mcc_enable_cache(void)
 {
     int ret = 0;
@@ -188,11 +267,12 @@ int mcc_enable_cache(void)
        use it */
     for (int mcc = 0; mcc < mcc_count; mcc++) {
         for (int plane = 0; plane < mcc_regs[mcc].plane_count; plane++) {
-            plane_write32(mcc, plane, PLANE_CACHE_ENABLE, mcc_regs[mcc].cache_enable_val);
-            if (plane_poll32(mcc, plane, PLANE_CACHE_STATUS, mcc_regs[mcc].cache_status_mask,
-                             mcc_regs[mcc].cache_status_val, CACHE_ENABLE_TIMEOUT)) {
+            plane_write32(mcc, plane, mcc_regs[mcc].cache_enable, mcc_regs[mcc].cache_enable_val);
+            if (plane_poll32(mcc, plane, mcc_regs[mcc].cache_status,
+                             mcc_regs[mcc].cache_status_mask, mcc_regs[mcc].cache_status_val,
+                             CACHE_ENABLE_TIMEOUT)) {
                 printf("MCC: timeout while enabling cache for MCC %d plane %d: 0x%x\n", mcc, plane,
-                       plane_read32(mcc, plane, PLANE_CACHE_STATUS));
+                       plane_read32(mcc, plane, mcc_regs[mcc].cache_status));
                 ret = -1;
             } else if (mcc_regs[mcc].cache_disable) {
                 plane_write32(mcc, plane, mcc_regs[mcc].cache_disable, 0);
@@ -318,6 +398,8 @@ int mcc_init_t8103(int node, int *path, bool t8112)
     }
 
     mcc_regs[0].dcs_count = val;
+    mcc_regs[0].cache_enable = PLANE_CACHE_ENABLE;
+    mcc_regs[0].cache_status = PLANE_CACHE_STATUS;
     mcc_regs[0].cache_enable_val = T8103_CACHE_WAYS;
     mcc_regs[0].cache_ways = T8103_CACHE_WAYS;
     mcc_regs[0].cache_status_mask = T8103_CACHE_STATUS_MASK;
@@ -369,6 +451,8 @@ int mcc_init_t6000(int node, int *path, bool t602x)
         mcc_regs[i].dcs_stride = T6000_DCS_STRIDE;
         mcc_regs[i].dcs_count = T6000_DCS_COUNT;
 
+        mcc_regs[i].cache_enable = PLANE_CACHE_ENABLE;
+        mcc_regs[i].cache_status = PLANE_CACHE_STATUS;
         mcc_regs[i].cache_enable_val = t602x ? 1 : T6000_CACHE_WAYS;
         mcc_regs[i].cache_ways = T6000_CACHE_WAYS;
         mcc_regs[i].cache_status_mask = T6000_CACHE_STATUS_MASK;
@@ -406,6 +490,8 @@ int mcc_init_t6031(int *path, u32 reg_offset, u32 plane_count, u32 dcs_count)
         mcc_regs[i].dcs_stride = T6031_DCS_STRIDE;
         mcc_regs[i].dcs_count = dcs_count;
 
+        mcc_regs[i].cache_enable = PLANE_CACHE_ENABLE;
+        mcc_regs[i].cache_status = PLANE_CACHE_STATUS;
         mcc_regs[i].cache_enable_val = 1;
         mcc_regs[i].cache_ways = T6031_CACHE_WAYS;
         mcc_regs[i].cache_status_mask = T6031_CACHE_STATUS_MASK;
@@ -439,6 +525,8 @@ int mcc_init_t8122(int *path, u32 reg_offset, u32 plane_count, u32 dcs_count,
         mcc_regs[i].dcs_stride = T6031_DCS_STRIDE;
         mcc_regs[i].dcs_count = dcs_count;
 
+        mcc_regs[i].cache_enable = PLANE_CACHE_ENABLE;
+        mcc_regs[i].cache_status = PLANE_CACHE_STATUS;
         mcc_regs[i].cache_enable_val = 1;
         mcc_regs[i].cache_ways = T8122_CACHE_WAYS;
         mcc_regs[i].cache_status_mask = T8122_CACHE_STATUS_MASK;
@@ -474,12 +562,12 @@ int mcc_init_m3(int node, int *path)
     u32 plane_count = 0;
     u32 dcs_count = 0;
 
-    if (!ADT_GETPROP(adt, node, "dcs-count-per-amcc", &dcs_count)) {
+    if (ADT_GETPROP(adt, node, "dcs-count-per-amcc", &dcs_count) != sizeof(dcs_count)) {
         printf("MCC: Failed to get dcs count!\n");
         return -1;
     }
 
-    if (!ADT_GETPROP(adt, node, "plane-count-per-amcc", &plane_count)) {
+    if (ADT_GETPROP(adt, node, "plane-count-per-amcc", &plane_count) != sizeof(plane_count)) {
         printf("MCC: Failed to get plane count!\n");
         return -1;
     }
@@ -505,19 +593,82 @@ int mcc_init_m3(int node, int *path)
     return 0;
 }
 
+int mcc_init_t8140(int *path, u32 reg_offset, u32 plane_count, u64 plane_stride, u32 dcs_count)
+{
+    for (int i = 0; i < mcc_count; i++) {
+        u64 base;
+        if (adt_get_reg(adt, path, "reg", i + reg_offset, &base, NULL)) {
+            printf("MCC: Failed to get reg index %d!\n", i + reg_offset);
+            return -1;
+        }
+
+        mcc_regs[i].plane_base = base + T6031_PLANE_OFFSET;
+        mcc_regs[i].plane_stride = plane_stride;
+        mcc_regs[i].plane_count = plane_count;
+
+        mcc_regs[i].global_base = base + T6031_GLOBAL_OFFSET;
+
+        mcc_regs[i].dcs_base = base + T6031_DCS_OFFSET;
+        mcc_regs[i].dcs_stride = T6031_DCS_STRIDE;
+        mcc_regs[i].dcs_count = dcs_count;
+
+        mcc_regs[i].cache_enable = T6041_PLANE_CACHE_ENABLE;
+        mcc_regs[i].cache_status = T6041_PLANE_CACHE_STATUS;
+        mcc_regs[i].cache_enable_val = 0x8000000c;
+        mcc_regs[i].cache_ways = T6041_CACHE_WAYS;
+        mcc_regs[i].cache_status_mask = T6041_CACHE_STATUS_MASK;
+        mcc_regs[i].cache_status_val = T6041_CACHE_STATUS_VAL;
+        mcc_regs[i].cache_disable = 0;
+        mcc_regs[i].has_cache_ctrl = true;
+
+        mcc_regs[i].tz = &t604x_tz_regs;
+    }
+
+    return 0;
+}
+
+int mcc_init_t604x(int *path, u32 reg_offset, u32 plane_count, u64 plane_stride, u32 dcs_count)
+{
+    for (int i = 0; i < mcc_count; i++) {
+        u64 base;
+        if (adt_get_reg(adt, path, "reg", i + reg_offset, &base, NULL)) {
+            printf("MCC: Failed to get reg index %d!\n", i + reg_offset);
+            return -1;
+        }
+
+        mcc_regs[i].plane_base = base + T6000_PLANE_OFFSET;
+        mcc_regs[i].plane_stride = plane_stride;
+        mcc_regs[i].plane_count = plane_count;
+
+        mcc_regs[i].global_base = base + T6000_GLOBAL_OFFSET;
+
+        mcc_regs[i].dcs_base = base + T6000_DCS_OFFSET;
+        mcc_regs[i].dcs_stride = T6000_DCS_STRIDE;
+        mcc_regs[i].dcs_count = dcs_count;
+
+        mcc_regs[i].cache_enable = T6041_PLANE_CACHE_ENABLE;
+        mcc_regs[i].cache_status = T6041_PLANE_CACHE_STATUS;
+        mcc_regs[i].cache_enable_val = 0x8000000c;
+        mcc_regs[i].cache_ways = T6041_CACHE_WAYS;
+        mcc_regs[i].cache_status_mask = T6041_CACHE_STATUS_MASK;
+        mcc_regs[i].cache_status_val = T6041_CACHE_STATUS_VAL;
+        mcc_regs[i].cache_disable = 0;
+        mcc_regs[i].has_cache_ctrl = true;
+
+        mcc_regs[i].tz = &t604x_tz_regs;
+    }
+
+    return 0;
+}
+
 int mcc_init_m4(int node, int *path)
 {
     u64 amcc_count = 0;
-    u32 count_len;
-    const void *count = adt_getprop(adt, node, "amcc_aperture_count", &count_len);
-    if (!count)
-        count = adt_getprop(adt, node, "amcc-count", &count_len);
-    if (!count || (count_len != sizeof(u32) && count_len != sizeof(u64))) {
+    if (!mcc_read_u32_or_u64(node, "amcc_aperture_count", &amcc_count) &&
+        !mcc_read_u32_or_u64(node, "amcc-count", &amcc_count)) {
         printf("MCC: Failed to get mcc count!\n");
         return -1;
     }
-    /* T8132 uses a 32-bit aperture count; other M4 ADTs use a 64-bit count. */
-    memcpy(&amcc_count, count, count_len);
 
     if (amcc_count > MAX_MCC_INSTANCES) {
         printf("MCC: Too many instances, increase MAX_MCC_INSTANCES!\n");
@@ -534,7 +685,10 @@ int mcc_init_m4(int node, int *path)
         return -1;
     }
 
-    if (ADT_GETPROP(adt, node, "plane-count-per-amcc", &plane_count) != sizeof(plane_count)) {
+    if (adt_is_compatible(adt, node, "mcc,t6041") || adt_is_compatible(adt, node, "mcc,t8140")) {
+        plane_count = mcc_read_plane_count(node, 4);
+    } else if (ADT_GETPROP(adt, node, "plane-count-per-amcc", &plane_count) !=
+               sizeof(plane_count)) {
         printf("MCC: Failed to get plane count!\n");
         return -1;
     }
@@ -543,8 +697,19 @@ int mcc_init_m4(int node, int *path)
 
     int ret = -1;
     if (adt_is_compatible(adt, node, "mcc,t8132")) {
-        int reg_offset = 7;
+        u32 reg_offset = 7;
+        ADT_GETPROP(adt, node, "amcc_aperture_reg_idx", &reg_offset);
         ret = mcc_init_t8122(path, reg_offset, plane_count, dcs_count, &t6030_tz_regs);
+    } else if (adt_is_compatible(adt, node, "mcc,t8140")) {
+        u32 reg_offset = 2;
+        ADT_GETPROP(adt, node, "amcc-reg-idx", &reg_offset);
+        ret = mcc_init_t8140(path, reg_offset, plane_count,
+                             mcc_read_plane_stride(T6031_PLANE_STRIDE), dcs_count);
+    } else if (adt_is_compatible(adt, node, "mcc,t6041")) {
+        u32 reg_offset = 12;
+        ADT_GETPROP(adt, node, "amcc-reg-idx", &reg_offset);
+        ret = mcc_init_t604x(path, reg_offset, plane_count,
+                             mcc_read_plane_stride(T6000_PLANE_STRIDE), dcs_count);
     } else {
         printf("MCC: Unsupported version:%s\n", adt_get_property(adt, node, "compatible")->value);
     }
@@ -560,64 +725,79 @@ int mcc_init_m4(int node, int *path)
     return 0;
 }
 
-int mcc_init_t8140(int node, int *path)
+int mcc_init_t8142(int *path, u32 reg_offset, u32 plane_count, u64 plane_stride, u32 dcs_count)
 {
-    u32 amcc_count = 1;
-    u32 amcc_reg_idx = 0;
-    u32 dcs_count = 0;
-    u32 plane_count = 0;
-    u32 plane_stride = T8140_PLANE_STRIDE;
-    int lock_node;
-
-    printf("MCC: Initializing T8140 AMCCs...\n");
-
-    if (ADT_GETPROP(adt, node, "amcc-reg-idx", &amcc_reg_idx) < 0) {
-        printf("MCC: Failed to get amcc-reg-idx property!\n");
-        return -1;
-    }
-
-    ADT_GETPROP(adt, node, "amcc-count", &amcc_count);
-    ADT_GETPROP(adt, node, "dcs-count-per-amcc", &dcs_count);
-
-    lock_node = adt_path_offset(adt, "/chosen/lock-regs/amcc");
-    if (lock_node >= 0) {
-        ADT_GETPROP(adt, lock_node, "plane-count", &plane_count);
-        ADT_GETPROP(adt, lock_node, "plane-stride", &plane_stride);
-    }
-    if (!plane_count) {
-        u32 plane_mask = 0;
-
-        if (ADT_GETPROP(adt, node, "amcc-plane-enable-mask", &plane_mask) > 0) {
-            /* Avoid a libgcc popcount helper with -mgeneral-regs-only. */
-            while (plane_mask) {
-                plane_count++;
-                plane_mask &= plane_mask - 1;
-            }
-        }
-    }
-    if (!plane_count)
-        plane_count = 4;
-
-    mcc_count = amcc_count;
-    if (mcc_count > MAX_MCC_INSTANCES) {
-        printf("MCC: Too many instances, increase MAX_MCC_INSTANCES!\n");
-        mcc_count = MAX_MCC_INSTANCES;
-    }
-
     for (int i = 0; i < mcc_count; i++) {
-        if (adt_get_reg(adt, path, "reg", amcc_reg_idx + i, &mcc_regs[i].plane_base, NULL)) {
-            printf("MCC: Failed to get AMCC reg index %d!\n", amcc_reg_idx + i);
+        u64 base;
+        if (adt_get_reg(adt, path, "reg", i + reg_offset, &base, NULL)) {
+            printf("MCC: Failed to get reg index %d!\n", i + reg_offset);
             return -1;
         }
 
+        mcc_regs[i].plane_base = base;
         mcc_regs[i].plane_stride = plane_stride;
         mcc_regs[i].plane_count = plane_count;
+
+        mcc_regs[i].global_base = base + T6031_GLOBAL_OFFSET;
+
+        mcc_regs[i].dcs_base = base + T8142_DCS_OFFSET;
+        mcc_regs[i].dcs_stride = T6031_DCS_STRIDE;
         mcc_regs[i].dcs_count = dcs_count;
-        mcc_regs[i].has_cache_ctrl = false;
-        mcc_regs[i].tz = NULL;
+
+        mcc_regs[i].cache_enable = T6041_PLANE_CACHE_ENABLE;
+        mcc_regs[i].cache_status = T6041_PLANE_CACHE_STATUS;
+        mcc_regs[i].cache_enable_val = T8142_CACHE_WAYS;
+        mcc_regs[i].cache_ways = T8142_CACHE_WAYS;
+        mcc_regs[i].cache_status_mask = T8142_CACHE_STATUS_MASK;
+        mcc_regs[i].cache_status_val = T8142_CACHE_STATUS_VAL;
+        mcc_regs[i].cache_disable = T8142_CACHE_DISABLE;
+        mcc_regs[i].has_cache_ctrl = true;
+
+        mcc_regs[i].tz = &t604x_tz_regs;
     }
 
-    printf("MCC: Initialized T8140 AMCCs (%d instances, %d planes, %d channels)\n", mcc_count,
+    return 0;
+}
+
+int mcc_init_m5(int node, int *path)
+{
+    u64 amcc_count = 0;
+    if (!mcc_read_u32_or_u64(node, "amcc-count", &amcc_count)) {
+        printf("MCC: Failed to get mcc count!\n");
+        return -1;
+    }
+
+    if (amcc_count > MAX_MCC_INSTANCES) {
+        printf("MCC: Too many instances, increase MAX_MCC_INSTANCES!\n");
+        mcc_count = MAX_MCC_INSTANCES;
+    } else {
+        mcc_count = amcc_count;
+    }
+
+    u32 dcs_count = 0;
+    if (ADT_GETPROP(adt, node, "dcs-count-per-amcc", &dcs_count) != sizeof(dcs_count)) {
+        printf("MCC: Failed to get dcs count!\n");
+        return -1;
+    }
+
+    u32 plane_count = mcc_read_plane_count(node, 4);
+
+    printf("MCC: Initializing T%x MCCs (%d instances)...\n", chip_id, mcc_count);
+
+    int ret = -1;
+    if (adt_is_compatible(adt, node, "mcc,t8142")) {
+        u32 reg_offset = 1;
+        ADT_GETPROP(adt, node, "amcc-reg-idx", &reg_offset);
+        ret = mcc_init_t8142(path, reg_offset, plane_count,
+                             mcc_read_plane_stride(T6031_PLANE_STRIDE), dcs_count);
+    } else {
+        printf("MCC: Unsupported version: %s\n", adt_get_property(adt, node, "compatible")->value);
+    }
+
+    if (ret)
+        return ret;
+
+    printf("MCC: Initialized T%x MCCs (%d instances, %d planes, %d channels)\n", chip_id, mcc_count,
            mcc_regs[0].plane_count, mcc_regs[0].dcs_count);
 
     mcc_initialized = true;
@@ -647,12 +827,16 @@ int mcc_init(void)
         return mcc_init_m3(node, path);
     } else if (adt_is_compatible(adt, node, "mcc,t8132")) {
         return mcc_init_m4(node, path);
+    } else if (adt_is_compatible(adt, node, "mcc,t8140")) {
+        return mcc_init_m4(node, path);
+    } else if (adt_is_compatible(adt, node, "mcc,t8142")) {
+        return mcc_init_m5(node, path);
     } else if (adt_is_compatible(adt, node, "mcc,t6030")) {
         return mcc_init_m3(node, path);
     } else if (adt_is_compatible(adt, node, "mcc,t6031")) {
         return mcc_init_m3(node, path);
-    } else if (adt_is_compatible(adt, node, "mcc,t8140")) {
-        return mcc_init_t8140(node, path);
+    } else if (adt_is_compatible(adt, node, "mcc,t6041")) {
+        return mcc_init_m4(node, path);
     } else {
         printf("MCC: Unsupported version:%s\n", adt_get_property(adt, node, "compatible")->value);
         return -1;
