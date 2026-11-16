@@ -186,6 +186,8 @@ enum fw_version {
     V26_4,
     V26_6,
     V26_6_2,
+    V27_2,
+    V27_3,
     NUM_FW_VERSIONS,
 };
 
