@@ -239,7 +239,9 @@ struct entry dapf_entries[] = {
     {"/arm-io/dart-pmp", 1},     {"/arm-io/dart-dcp", 1},
     {"/arm-io/dart-dcpext0", 1}, {"/arm-io/dart-isp", 5},
     {"/arm-io/dart-isp0", 5},    {"/arm-io/dart-ane", 3},
-    {"/arm-io/dart-ave", 3},     {NULL, -1},
+    {"/arm-io/dart-ane0", 3},    {"/arm-io/dart-ave", 3},
+    {"/arm-io/dart-ave0", 3},    {"/arm-io/dart-ave1", 3},
+    {NULL, -1},
 };
 
 static int dapf_table_index(const char *path)

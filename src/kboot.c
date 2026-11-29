@@ -1856,6 +1856,10 @@ static int dt_reserve_asc_firmware(const char *adt_path, const char *adt_path_al
     u32 segments_len;
 
     seg = adt_getprop(adt, node, "segment-ranges", &segments_len);
+    if (!seg || !segments_len)
+        return 0;
+    if (segments_len % sizeof(*seg))
+        bail("ADT: invalid ASC segment ranges for '%s'\n", adt_path);
     unsigned int num_maps = segments_len / sizeof(*seg);
 
     for (unsigned i = 0; i < num_maps; i++) {
@@ -1873,7 +1877,7 @@ static int dt_reserve_asc_firmware(const char *adt_path, const char *adt_path_al
         int mem_node =
             dt_get_or_add_reserved_mem(node_name, "apple,asc-mem", true, seg->phys, seg_size);
         if (mem_node < 0)
-            return ret;
+            return mem_node;
         uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
 
         /* Identity segments are reserved data, not existing device mappings. */
@@ -1883,7 +1887,10 @@ static int dt_reserve_asc_firmware(const char *adt_path, const char *adt_path_al
                 return ret;
         }
 
-        ret = dt_device_add_mem_region(fdt_path, mem_phandle, NULL);
+        const char *region_name = NULL;
+        if (strcmp(fdt_path, "ane") == 0)
+            region_name = i == 0 ? "text" : (i == 1 ? "data" : NULL);
+        ret = dt_device_add_mem_region(fdt_path, mem_phandle, region_name);
         if (ret < 0)
             return ret;
 
@@ -2864,6 +2871,18 @@ int kboot_prepare_dt(void *fdt)
     if (dt_disable_missing_devs("i2c", "i2c@", 8))
         return -1;
     if (dt_setup_sio())
+        return -1;
+    if (fdt_get_alias(dt, "ane") &&
+        dt_reserve_asc_firmware("/arm-io/ane", "/arm-io/ane0", "ane", true, 0))
+        return -1;
+    if (fdt_get_alias(dt, "ave") &&
+        dt_reserve_asc_firmware("/arm-io/ave", NULL, "ave", true, 0))
+        return -1;
+    if (fdt_get_alias(dt, "ave0") &&
+        dt_reserve_asc_firmware("/arm-io/ave0", NULL, "ave0", true, 0))
+        return -1;
+    if (fdt_get_alias(dt, "ave1") &&
+        dt_reserve_asc_firmware("/arm-io/ave1", NULL, "ave1", true, 0))
         return -1;
     if (dt_reserve_asc_firmware("/arm-io/isp", "/arm-io/isp0", "isp", false, isp_iova_base()))
         return -1;
