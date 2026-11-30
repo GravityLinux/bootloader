@@ -1192,6 +1192,15 @@ static const struct adt_tunable_info usb4_nhi_tunables[] = {
     {"fw_int_ctl_management_tunables", "apple,tunable-nhi", 0x4000, 0x4000, true},
 };
 
+/* CIO v2 integrates the old descriptor/data fabrics into the NHI and
+ * publishes only the two merge-fabric tables plus interrupt management.
+ */
+static const struct adt_tunable_info usb4_nhi_tunables_v2[] = {
+    {"hi_up_merge_fabric_tunables", "apple,tunable-nhi", 0xf8000, 0x4000, true},
+    {"hi_dn_merge_fabric_tunables", "apple,tunable-nhi", 0xfc000, 0x4000, true},
+    {"fw_int_ctl_management_tunables", "apple,tunable-nhi", 0x4000, 0x4000, true},
+};
+
 static const struct adt_tunable_info usb4_rc_tunables[] = {
     {"top_tunables", "apple,tunable-rc", 0x0, 0x4000, true},
     {"hbw_fabric_tunables", "apple,tunable-rc", 0x4000, 0x4000, true},
@@ -1323,9 +1332,22 @@ const char *nhi_compatibles[] = {
     "apple,t8103-usb4-nhi",
 };
 
+struct acio_match_data {
+    u64 router_uuid;
+    bool v2;
+};
+
 static int dt_copy_acio_tunables(void *dt, int adt_node, int fdt_node, int index, void *data)
 {
-    u64 router_uuid = data ? *(u64 *)data : 0;
+    const struct acio_match_data *match = data;
+    bool is_v2 = adt_is_compatible_at(adt, adt_node, "acio,v2", 0);
+    if (!match || is_v2 != match->v2)
+        return 0;
+
+    const struct adt_tunable_info *nhi_tunables =
+        is_v2 ? usb4_nhi_tunables_v2 : usb4_nhi_tunables;
+    size_t n_nhi_tunables =
+        is_v2 ? ARRAY_SIZE(usb4_nhi_tunables_v2) : ARRAY_SIZE(usb4_nhi_tunables);
     int node;
     int ret;
 
@@ -1339,19 +1361,19 @@ static int dt_copy_acio_tunables(void *dt, int adt_node, int fdt_node, int index
         if (!dt_node_is_compatible(dt, node, nhi_compatibles, ARRAY_SIZE(nhi_compatibles)))
             continue;
 
-        ret = __dt_copy_acio_tunables(adt_node, node, usb4_nhi_tunables,
-                                      ARRAY_SIZE(usb4_nhi_tunables));
+        ret = __dt_copy_acio_tunables(adt_node, node, nhi_tunables, n_nhi_tunables);
         if (ret < 0)
             return ret;
 
-        if (router_uuid)
-            dt_copy_usb4_drom(adt_node, node, router_uuid | index);
+        if (match->router_uuid)
+            dt_copy_usb4_drom(adt_node, node, match->router_uuid | index);
     }
 
     return 0;
 }
 
 #define ADT_T8103_USB4_ACIO_REG_NUM 2
+#define ADT_T6040_USB4_ACIO_REG_NUM 1
 #define FDT_T8103_USB4_ACIO_REG_NUM 0
 
 const char *acio_compatibles[] = {
@@ -1365,9 +1387,15 @@ static int dt_set_acio_tunables(void)
     if (!router_uuid)
         bail("ADT: unable to generate USB4 router UUID\n");
 
+    struct acio_match_data v1 = {.router_uuid = router_uuid, .v2 = false};
     kboot_setup_matching_nodes(dt, MAX_CIO_DEVS, "acio", ADT_T8103_USB4_ACIO_REG_NUM,
                                acio_compatibles, ARRAY_SIZE(acio_compatibles),
-                               FDT_T8103_USB4_ACIO_REG_NUM, dt_copy_acio_tunables, &router_uuid);
+                               FDT_T8103_USB4_ACIO_REG_NUM, dt_copy_acio_tunables, &v1);
+
+    struct acio_match_data v2 = {.router_uuid = router_uuid, .v2 = true};
+    kboot_setup_matching_nodes(dt, MAX_CIO_DEVS, "acio", ADT_T6040_USB4_ACIO_REG_NUM,
+                               acio_compatibles, ARRAY_SIZE(acio_compatibles),
+                               FDT_T8103_USB4_ACIO_REG_NUM, dt_copy_acio_tunables, &v2);
 
     return 0;
 }
