@@ -354,6 +354,38 @@ cleanup:
     return 0;
 }
 
+/* CIO4 separates the fabric/common controls from the analog register bank. */
+static const struct atc_tunable_info atc_tunables_t6040[] = {
+    {"tunable_ATC_FABRIC", "apple,tunable-cio4-fabric", 0, 0x4000, true},
+    {"tunable_ATC_COMMON_CFG", "apple,tunable-cio4-common", 0, 0x4000, true},
+    {"tunable_LN0_RX_CFG_TX_OF_RXCLK", "apple,tunable-cio4-analog", 0xd000, 0x1000, true},
+    {"tunable_LN1_RX_CFG_TX_OF_RXCLK", "apple,tunable-cio4-analog", 0x1d000, 0x1000, true},
+    {"tunable_AUS40CMN_SHM", "apple,tunable-cio4-analog", 0xa00, 0x200, true},
+    {"tunable_AUSPLL_CORE", "apple,tunable-cio4-analog", 0x3200, 0x200, true},
+    {"tunable_CIO4PLL_CORE", "apple,tunable-cio4-analog", 0x3a00, 0x200, true},
+};
+
+static int dt_copy_cio4_tunables(void *dt, int adt_node, int fdt_node, __always_unused int port,
+                                 __always_unused void *data)
+{
+    const char *adt_path = adt_get_name(adt, adt_node);
+
+    if (!adt_is_compatible_at(adt, adt_node, "atc-phy,t6040", 0))
+        return 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t6040); i++) {
+        if (dt_append_atc_tunable(dt, adt_node, fdt_node, &atc_tunables_t6040[i])) {
+            printf("FDT: Unable to copy CIO4 calibration for %s\n", adt_path);
+            for (size_t j = 0; j < ARRAY_SIZE(atc_tunables_t6040); j++)
+                fdt_delprop(dt, fdt_node, atc_tunables_t6040[j].fdt_name);
+            fdt_setprop_string(dt, fdt_node, "status", "disabled");
+            return 0;
+        }
+    }
+
+    return 0;
+}
+
 /*
  * These register mapping is valid for:
  * - M1 to M4
@@ -364,15 +396,26 @@ cleanup:
 #define ADT_T8103_USB2PHY_REG_NUM 0
 #define FDT_T8103_USB2PHY_REG_NUM 3
 
+#define ADT_T6040_ATCPHY_CORE_REG_NUM 2
+#define FDT_T6040_ATCPHY_CORE_REG_NUM 0
+
 const char *atcphy_compatibles[] = {
     "apple,t8103-atcphy",
     "apple,t8122-atcphy",
     "apple,t8130-atcphy",
 };
 
+const char *atcphy_t6040_compatibles[] = {
+    "apple,t6040-atcphy",
+};
+
 int kboot_setup_atc(void *dt)
 {
-    return kboot_setup_matching_nodes(dt, MAX_ATC_DEVS, "atc-phy", ADT_T8103_USB2PHY_REG_NUM,
-                                      atcphy_compatibles, ARRAY_SIZE(atcphy_compatibles),
-                                      FDT_T8103_USB2PHY_REG_NUM, dt_copy_atc_tunables, NULL);
+    kboot_setup_matching_nodes(dt, MAX_ATC_DEVS, "atc-phy", ADT_T8103_USB2PHY_REG_NUM,
+                               atcphy_compatibles, ARRAY_SIZE(atcphy_compatibles),
+                               FDT_T8103_USB2PHY_REG_NUM, dt_copy_atc_tunables, NULL);
+
+    return kboot_setup_matching_nodes(dt, MAX_ATC_DEVS, "atc-phy", ADT_T6040_ATCPHY_CORE_REG_NUM,
+                                      atcphy_t6040_compatibles, ARRAY_SIZE(atcphy_t6040_compatibles),
+                                      FDT_T6040_ATCPHY_CORE_REG_NUM, dt_copy_cio4_tunables, NULL);
 }
