@@ -29,6 +29,15 @@ void *dart_translate(dart_dev_t *dart, uintptr_t iova);
 void *dart_translate_silent(dart_dev_t *dart, uintptr_t iova);
 u64 dart_search(dart_dev_t *dart, void *paddr);
 u64 dart_find_iova(dart_dev_t *dart, s64 start, size_t len);
+struct dart_mapping {
+    u64 iova;
+    u64 phys;
+    u64 size;
+};
+
+typedef int (*dart_walk_cb)(const struct dart_mapping *mapping, void *cookie);
+
+int dart_walk_fdt_mappings(void *dt, u32 phandle, u32 sid, dart_walk_cb cb, void *cookie);
 void dart_shutdown(dart_dev_t *dart);
 u64 dart_vm_base(dart_dev_t *dart);
 

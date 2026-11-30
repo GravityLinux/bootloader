@@ -55,6 +55,7 @@
 #define DART_PTE_SP_END           GENMASK(51, 40)
 #define DART_T8020_PTE_OFFSET     GENMASK(39, 14)
 #define DART_T6000_PTE_OFFSET     GENMASK(39, 10)
+#define DART_T8110_PTE_OFFSET     GENMASK(37, 10)
 #define DART_T8020_PTE_DISABLE_SP BIT(1)
 #define DART_T6000_PTE_REALTIME   BIT(1)
 #define DART_PTE_VALID            BIT(0)
@@ -67,6 +68,7 @@
 #define DART_T8110_TCR_OFF              0x1000
 #define DART_T8110_TCR_REMAP            GENMASK(11, 8)
 #define DART_T8110_TCR_REMAP_EN         BIT(7)
+#define DART_T8110_TCR_FOUR_LEVELS      BIT(3)
 #define DART_T8110_TCR_BYPASS_DAPF      BIT(2)
 #define DART_T8110_TCR_BYPASS_DART      BIT(1)
 #define DART_T8110_TCR_TRANSLATE_ENABLE BIT(0)
@@ -181,7 +183,7 @@ const struct dart_params dart_t8110 = {
     .sid_count = 256,
     .pte_flags =
         FIELD_PREP(DART_PTE_SP_END, 0xfff) | FIELD_PREP(DART_PTE_SP_START, 0) | DART_PTE_VALID,
-    .offset_mask = DART_T6000_PTE_OFFSET,
+    .offset_mask = DART_T8110_PTE_OFFSET,
     .tcr_enabled = DART_T8110_TCR_TRANSLATE_ENABLE,
     .tcr_disabled = DART_T8110_TCR_BYPASS_DAPF | DART_T8110_TCR_BYPASS_DART,
     .tcr_off = DART_T8110_TCR_OFF,
@@ -367,6 +369,38 @@ void dart_lock_adt(const char *path, int instance)
     }
 }
 
+static const struct dart_params *dart_params_for_type(enum dart_type_t type)
+{
+    switch (type) {
+        case DART_T8020:
+            return &dart_t8020;
+        case DART_T8110:
+            return &dart_t8110;
+        case DART_T6000:
+            return &dart_t6000;
+    }
+
+    return NULL;
+}
+
+static int dart_fdt_type(void *dt, int node, enum dart_type_t *type, const char **type_s)
+{
+    if (fdt_node_check_compatible(dt, node, "apple,t8103-dart") == 0) {
+        *type = DART_T8020;
+        *type_s = "t8020";
+    } else if (fdt_node_check_compatible(dt, node, "apple,t6000-dart") == 0) {
+        *type = DART_T6000;
+        *type_s = "t6000";
+    } else if (fdt_node_check_compatible(dt, node, "apple,t8110-dart") == 0) {
+        *type = DART_T8110;
+        *type_s = "t8110";
+    } else {
+        return -1;
+    }
+
+    return 0;
+}
+
 dart_dev_t *dart_init_fdt(void *dt, u32 phandle, int device, bool keep_pts)
 {
     int node = fdt_node_offset_by_phandle(dt, phandle);
@@ -383,16 +417,7 @@ dart_dev_t *dart_init_fdt(void *dt, u32 phandle, int device, bool keep_pts)
     const char *type_s;
     const char *name = fdt_get_name(dt, node, NULL);
 
-    if (fdt_node_check_compatible(dt, node, "apple,t8103-dart") == 0) {
-        type = DART_T8020;
-        type_s = "t8020";
-    } else if (fdt_node_check_compatible(dt, node, "apple,t6000-dart") == 0) {
-        type = DART_T6000;
-        type_s = "t6000";
-    } else if (fdt_node_check_compatible(dt, node, "apple,t8110-dart") == 0) {
-        type = DART_T8110;
-        type_s = "t8110";
-    } else {
+    if (dart_fdt_type(dt, node, &type, &type_s) < 0) {
         printf("dart: dart %s at 0x%lx is of an unknown type\n", name, base);
         return NULL;
     }
@@ -406,6 +431,149 @@ dart_dev_t *dart_init_fdt(void *dt, u32 phandle, int device, bool keep_pts)
            dart->locked ? " (locked)" : "");
 
     return dart;
+}
+
+#define DART_WALK_MAX_TABLES 128
+
+struct dart_walk_ctx {
+    const struct dart_params *params;
+    dart_walk_cb cb;
+    void *cookie;
+    u64 tables[DART_WALK_MAX_TABLES];
+    unsigned int table_count;
+    bool has_pending;
+    struct dart_mapping pending;
+};
+
+static bool dart_ram_valid(u64 addr, u64 size)
+{
+    u64 end = ram_base + mem_size_actual;
+    return size && addr >= ram_base && addr < end && size <= end - addr;
+}
+
+static int dart_walk_flush(struct dart_walk_ctx *ctx)
+{
+    if (!ctx->has_pending)
+        return 0;
+    ctx->has_pending = false;
+    return ctx->cb(&ctx->pending, ctx->cookie);
+}
+
+static int dart_walk_table(struct dart_walk_ctx *ctx, u64 table, unsigned int shift, u64 base)
+{
+    if (!dart_ram_valid(table, SZ_16K) || ctx->table_count >= DART_WALK_MAX_TABLES) {
+        printf("dart: invalid page-table bounds at 0x%lx\n", table);
+        return -1;
+    }
+    for (unsigned int i = 0; i < ctx->table_count; i++) {
+        if (ctx->tables[i] == table) {
+            printf("dart: cyclic page table at 0x%lx\n", table);
+            return -1;
+        }
+    }
+    ctx->tables[ctx->table_count++] = table;
+
+    const u64 *entries = (const u64 *)table;
+    for (unsigned int i = 0; i < SZ_16K / sizeof(u64); i++) {
+        u64 entry = entries[i];
+        if (!(entry & DART_PTE_VALID))
+            continue;
+
+        u64 phys = FIELD_GET(ctx->params->offset_mask, entry) << DART_PTE_OFFSET_SHIFT;
+        u64 iova = base + ((u64)i << shift);
+
+        if (shift > DART_PTE_OFFSET_SHIFT) {
+            int ret = dart_walk_table(ctx, phys, shift - 11, iova);
+            if (ret)
+                return ret;
+            continue;
+        }
+
+        if (!dart_ram_valid(phys, SZ_16K)) {
+            printf("dart: mapped page 0x%lx outside RAM\n", phys);
+            return -1;
+        }
+
+        if (ctx->has_pending && ctx->pending.phys + ctx->pending.size == phys &&
+            ctx->pending.iova + ctx->pending.size == iova) {
+            ctx->pending.size += SZ_16K;
+            continue;
+        }
+
+        int ret = dart_walk_flush(ctx);
+        if (ret)
+            return ret;
+
+        ctx->pending = (struct dart_mapping){.iova = iova, .phys = phys, .size = SZ_16K};
+        ctx->has_pending = true;
+    }
+
+    return 0;
+}
+
+/* Walk an existing hardware DART stream without modifying registers or page tables. */
+int dart_walk_fdt_mappings(void *dt, u32 phandle, u32 sid, dart_walk_cb cb, void *cookie)
+{
+    if (!dt || !cb)
+        return -1;
+
+    int node = fdt_node_offset_by_phandle(dt, phandle);
+    if (node < 0) {
+        printf("FDT: node for phandle %u not found\n", phandle);
+        return -1;
+    }
+
+    const char *status = fdt_getprop(dt, node, "status", NULL);
+    if (status && !strcmp(status, "disabled"))
+        return 0;
+
+    u64 base = dt_get_address(dt, node);
+    if (!base)
+        return -1;
+
+    enum dart_type_t type;
+    const char *type_s;
+    const char *name = fdt_get_name(dt, node, NULL);
+    if (dart_fdt_type(dt, node, &type, &type_s) < 0) {
+        printf("dart: dart %s at 0x%lx is of an unknown type\n", name, base);
+        return -1;
+    }
+
+    const struct dart_params *params = dart_params_for_type(type);
+    if (!params || sid >= (u32)params->sid_count) {
+        printf("dart: stream %u out of range for %s\n", sid, name);
+        return -1;
+    }
+
+    u32 tcr = read32(base + params->tcr_off + 4 * sid);
+    if (!(tcr & params->tcr_enabled))
+        return 0;
+
+    unsigned int root_shift =
+        (type == DART_T8110 && (tcr & DART_T8110_TCR_FOUR_LEVELS)) ? 36 : 25;
+
+    struct dart_walk_ctx *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx)
+        return -1;
+    ctx->params = params;
+    ctx->cb = cb;
+    ctx->cookie = cookie;
+
+    int ret = 0;
+    for (int ttbr_idx = 0; !ret && ttbr_idx < params->ttbr_count; ttbr_idx++) {
+        u32 ttbr = read32(base + params->ttbr_off + 4 * params->ttbr_count * sid + 4 * ttbr_idx);
+        if (!(ttbr & params->ttbr_valid))
+            continue;
+
+        u64 root = FIELD_GET(params->ttbr_addr, ttbr) << params->ttbr_shift;
+        ret = dart_walk_table(ctx, root, root_shift, (u64)ttbr_idx << 36);
+    }
+
+    if (!ret)
+        ret = dart_walk_flush(ctx);
+
+    free(ctx);
+    return ret;
 }
 
 int dart_setup_pt_region(dart_dev_t *dart, const char *path, int device, u64 vm_base)
