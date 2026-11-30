@@ -2156,8 +2156,52 @@ static struct disp_mapping disp_reserved_regions_t602x[] = {
     {"region-id-157", "region157", true, true, false},
 };
 
+/* Export opaque display power-LUT properties from /arm-io/disp0 when present,
+ * so the DCP driver can serve them back to firmware without embedding per-panel
+ * calibration tables. */
+static int dt_set_display_provider_properties(void)
+{
+    int anode = adt_path_offset(adt, "/arm-io/disp0");
+    if (anode < 0)
+        return 0;
+
+    int dcp = fdt_path_offset(dt, "dcp");
+    if (dcp < 0)
+        return 0;
+
+    ADT_FOREACH_PROPERTY(adt, anode, prop)
+    {
+        if (strnlen(prop->name, sizeof(prop->name)) == sizeof(prop->name))
+            bail("DCP: unterminated disp0 property name\n");
+        if (strncmp(prop->name, "power-lut-", 10))
+            continue;
+
+        u32 size = prop->size & 0x7fffffff;
+        if (!size || size > 4096)
+            bail("DCP: invalid display provider property %s (%u bytes)\n", prop->name, size);
+
+        dcp = fdt_path_offset(dt, "dcp");
+        if (dcp < 0)
+            bail("DCP: lost dcp node\n");
+
+        int child = fdt_subnode_offset(dt, dcp, "apple,provider-properties");
+        if (child == -FDT_ERR_NOTFOUND)
+            child = fdt_add_subnode(dt, dcp, "apple,provider-properties");
+        if (child < 0)
+            bail("DCP: cannot create provider properties node\n");
+
+        if (fdt_setprop(dt, child, prop->name, prop->value, size) < 0)
+            bail("DCP: cannot export display provider property %s\n", prop->name);
+    }
+
+    return 0;
+}
+
 static int dt_set_display(void)
 {
+    if (dt_set_display_provider_properties() < 0)
+        return -1;
+
     /* lock dart-disp0 to prevent old software from resetting it */
     dart_lock_adt("/arm-io/dart-disp0", 0);
 
