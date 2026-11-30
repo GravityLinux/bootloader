@@ -1826,6 +1826,116 @@ static int dt_vram_reserved_region(const char *dcp_alias, const char *disp_alias
                                    disp_reserved_regions_vram, &region, 1);
 }
 
+struct dt_dart_reserve_ctx {
+    const char *alias;
+    u32 dev_phandle;
+    u32 sid;
+    unsigned int count;
+};
+
+static int dt_reserve_dart_mapping_cb(const struct dart_mapping *m, void *cookie)
+{
+    struct dt_dart_reserve_ctx *ctx = cookie;
+    char name[64];
+
+    snprintf(name, sizeof(name), "%s-dart-%u@%lx", ctx->alias, ctx->sid, m->phys);
+    int mem = dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, m->phys, m->size);
+    if (mem < 0)
+        return mem;
+
+    u32 mem_phandle = fdt_get_phandle(dt, mem);
+    int ret = dt_device_set_reserved_mem(mem, name, ctx->dev_phandle, m->iova, m->size);
+    if (ret < 0)
+        return ret;
+
+    ret = dt_device_add_mem_region(ctx->alias, mem_phandle, NULL);
+    if (ret < 0)
+        return ret;
+
+    ctx->count++;
+    return 0;
+}
+
+static int dt_reserve_dart_mappings(const char *alias)
+{
+    const char *fdt_path = fdt_get_alias(dt, alias);
+    if (!fdt_path)
+        return 0;
+
+    int fdt_node = fdt_path_offset(dt, fdt_path);
+    if (fdt_node < 0)
+        return 0;
+
+    const char *status = fdt_getprop(dt, fdt_node, "status", NULL);
+    if (status && !strcmp(status, "disabled"))
+        return 0;
+
+    u32 dev_phandle = fdt_get_phandle(dt, fdt_node);
+    if (!dev_phandle) {
+        int ret = fdt_generate_phandle(dt, &dev_phandle);
+        if (!ret)
+            ret = fdt_setprop_u32(dt, fdt_node, "phandle", dev_phandle);
+        if (ret)
+            bail("FDT: couldn't set '%s.phandle' property: %d\n", fdt_path, ret);
+        fdt_node = fdt_path_offset(dt, fdt_path);
+        if (fdt_node < 0)
+            return -1;
+    }
+
+    int len;
+    const fdt32_t *iommus = fdt_getprop(dt, fdt_node, "iommus", &len);
+    if (!iommus || len <= 0 || (len % sizeof(fdt32_t)))
+        return 0;
+
+    struct {
+        u32 phandle;
+        u32 sid;
+    } streams[16];
+    size_t nstreams = 0;
+
+    /* Copy stream specifiers up front; FDT mutations below invalidate pointers. */
+    size_t ncells = (size_t)len / sizeof(fdt32_t);
+    for (size_t idx = 0; idx < ncells;) {
+        u32 iommu_ph = fdt32_ld(&iommus[idx++]);
+        int iommu_node = fdt_node_offset_by_phandle(dt, iommu_ph);
+        if (iommu_node < 0)
+            bail("FDT: '%s' references unknown iommu phandle %u\n", alias, iommu_ph);
+
+        int clen;
+        const fdt32_t *cells_prop = fdt_getprop(dt, iommu_node, "#iommu-cells", &clen);
+        if (!cells_prop || clen != sizeof(fdt32_t))
+            bail("FDT: missing #iommu-cells on iommu for '%s'\n", alias);
+
+        u32 cells = fdt32_ld(cells_prop);
+        if (cells < 1 || idx + cells > ncells || nstreams >= ARRAY_SIZE(streams))
+            bail("FDT: invalid iommus specifier on '%s'\n", alias);
+
+        streams[nstreams].phandle = iommu_ph;
+        streams[nstreams].sid = fdt32_ld(&iommus[idx]);
+        nstreams++;
+        idx += cells;
+    }
+
+    for (size_t i = 0; i < nstreams; i++) {
+        struct dt_dart_reserve_ctx ctx = {
+            .alias = alias,
+            .dev_phandle = dev_phandle,
+            .sid = streams[i].sid,
+            .count = 0,
+        };
+        int ret = dart_walk_fdt_mappings(dt, streams[i].phandle, streams[i].sid,
+                                         dt_reserve_dart_mapping_cb, &ctx);
+        if (ret < 0)
+            bail("FDT: failed to export preloaded DART mappings for '%s' stream %u\n", alias,
+                 streams[i].sid);
+        if (ctx.count)
+            printf("FDT: %s: reserved %u preloaded DART mappings (stream %u)\n", alias, ctx.count,
+                   streams[i].sid);
+    }
+
+    return 0;
+}
+
 static int dt_reserve_asc_firmware(const char *adt_path, const char *adt_path_alt,
                                    const char *fdt_path, bool remap, u64 base)
 {
@@ -2859,6 +2969,10 @@ int kboot_prepare_dt(void *fdt)
     if (dt_set_multitouch())
         return -1;
     if (dt_set_sep())
+        return -1;
+    if (dt_reserve_dart_mappings("aop"))
+        return -1;
+    if (dt_reserve_dart_mappings("aop1"))
         return -1;
     if (dt_set_pmp())
         return -1;
