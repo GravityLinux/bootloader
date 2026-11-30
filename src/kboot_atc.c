@@ -165,6 +165,7 @@ static const struct atc_fuse_info atc_fuses_t8112_port1[] = {
 static const struct atc_fuse_hw atc_fuses[] = {
     {"atc-phy,t8142", -1, NULL, 0},
     {"atc-phy,t8132", -1, NULL, 0},
+    {"atc-phy,t8130", -1, NULL, 0},
     {"atc-phy,t8122", -1, NULL, 0},
     {"atc-phy,t6020", -1, NULL, 0},
     {"atc-phy,t8112", 0, atc_fuses_t8112_port0, ARRAY_SIZE(atc_fuses_t8112_port0)},
@@ -277,8 +278,8 @@ static int dt_copy_atc_tunables(void *dt, int adt_node, int fdt_node, int port,
                                 __always_unused void *data)
 {
     int ret;
-    const struct atc_tunable_info *tunables;
-    size_t tunable_count;
+    const struct atc_tunable_info *tunables = NULL;
+    size_t tunable_count = 0;
     const char *adt_path = adt_get_name(adt, adt_node);
 
     ret = dt_append_fuses(dt, adt_node, fdt_node, port);
@@ -288,9 +289,12 @@ static int dt_copy_atc_tunables(void *dt, int adt_node, int fdt_node, int port,
         goto cleanup;
     }
 
-    if (adt_is_compatible_at(adt, adt_node, "atc-phy,t8132", 0) ||
-        adt_is_compatible_at(adt, adt_node, "atc-phy,t8122", 0) ||
-        adt_is_compatible_at(adt, adt_node, "atc-phy,t8142", 0)) {
+    if (adt_is_compatible_at(adt, adt_node, "atc-phy,t8130", 0)) {
+        tunables = atc_tunables_t8130;
+        tunable_count = atc_tunables_t8130_count;
+    } else if (adt_is_compatible_at(adt, adt_node, "atc-phy,t8132", 0) ||
+               adt_is_compatible_at(adt, adt_node, "atc-phy,t8122", 0) ||
+               adt_is_compatible_at(adt, adt_node, "atc-phy,t8142", 0)) {
         tunables = &atc_tunables_t8122[0];
         tunable_count = atc_tunables_t8122_count;
     } else {
@@ -341,8 +345,8 @@ cleanup:
      * sure we don't leave half-filled properties around so that we can at least
      * try to boot with USB2 support only.
      */
-    for (size_t i = 0; i < atc_tunables_t8103_count; ++i)
-        fdt_delprop(dt, fdt_node, atc_tunables_t8103[i].fdt_name);
+    for (size_t i = 0; i < tunable_count; ++i)
+        fdt_delprop(dt, fdt_node, tunables[i].fdt_name);
     fdt_delprop(dt, fdt_node, "apple,tunable-common-a");
     fdt_delprop(dt, fdt_node, "apple,tunable-common");
 
@@ -363,6 +367,7 @@ cleanup:
 const char *atcphy_compatibles[] = {
     "apple,t8103-atcphy",
     "apple,t8122-atcphy",
+    "apple,t8130-atcphy",
 };
 
 int kboot_setup_atc(void *dt)

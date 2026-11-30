@@ -87,6 +87,8 @@ extern const struct atc_tunable_info atc_tunables_t8103[];
 extern const size_t atc_tunables_t8103_count;
 extern const struct atc_tunable_info atc_tunables_t8122[];
 extern const size_t atc_tunables_t8122_count;
+extern const struct atc_tunable_info atc_tunables_t8130[];
+extern const size_t atc_tunables_t8130_count;
 
 /* Return the record count, zero for an absent optional table, or -1 on error. */
 int atc_get_tunables(int adt_node, const struct atc_tunable_info *info,
