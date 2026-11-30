@@ -430,6 +430,32 @@ static int dt_set_memory(void)
         }
     }
 
+    /* iBoot's trust cache may remain write-protected on secondary CPUs. */
+    int memory_map = adt_path_offset(adt, "/chosen/memory-map");
+    u64 trustcache[2];
+    if (memory_map >= 0 &&
+        ADT_GETPROP_ARRAY(adt, memory_map, "TrustCache", trustcache) == sizeof(trustcache) &&
+        trustcache[1]) {
+        u64 raw_end;
+        if (__builtin_add_overflow(trustcache[0], trustcache[1], &raw_end) ||
+            raw_end > UINT64_MAX - (get_page_size() - 1))
+            bail("FDT: Invalid iBoot trust cache range\n");
+
+        u64 start = ALIGN_DOWN(trustcache[0], get_page_size());
+        u64 end = ALIGN_UP(raw_end, get_page_size());
+
+        if (end <= dram_min || start >= dram_max) {
+            printf("FDT: iBoot trust cache 0x%lx..0x%lx outside usable memory, not reserving\n",
+                   start, end);
+        } else {
+            if (start < dram_min || end > dram_max)
+                bail("FDT: iBoot trust cache 0x%lx..0x%lx straddles usable memory\n", start, end);
+            printf("FDT: Reserving iBoot trust cache 0x%lx..0x%lx\n", start, end);
+            if (fdt_add_mem_rsv(dt, start, end - start))
+                bail("FDT: Could not reserve iBoot trust cache\n");
+        }
+    }
+
     printf("FDT: DRAM at 0x%lx size 0x%lx\n", dram_base, dram_size);
     printf("FDT: Usable memory is 0x%lx..0x%lx (0x%lx)\n", dram_min, dram_max, dram_max - dram_min);
 
