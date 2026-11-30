@@ -2565,6 +2565,14 @@ static int dt_set_isp_fwdata(void)
     if (adt_node < 0)
         return 0;
 
+    u32 fuse0, fuse1;
+    if (ADT_GETPROP(adt, adt_node, "fuse_aciphy_0", &fuse0) >= 0 &&
+        ADT_GETPROP(adt, adt_node, "fuse_aciphy_1", &fuse1) >= 0) {
+        fdt32_t fuses[] = {cpu_to_fdt32(fuse0), cpu_to_fdt32(fuse1)};
+        if (fdt_setprop(dt, fdt_node, "apple,aciphy-fuses", fuses, sizeof(fuses)))
+            bail("FDT: failed to pass ISP ACIPHY fuses\n");
+    }
+
     uint32_t dev_phandle = fdt_get_phandle(dt, fdt_node);
     if (!dev_phandle) {
         ret = fdt_generate_phandle(dt, &dev_phandle);
