@@ -1539,7 +1539,7 @@ static u64 dart_get_mapping(dart_dev_t *dart, const char *path, u64 paddr, size_
         return DART_PTR_ERR;
     }
 
-    return iova;
+    return iova | dart_dva_base(dart);
 }
 
 static int dt_device_set_reserved_mem(int node, const char *name, uint32_t phandle, u64 iova,
@@ -1943,21 +1943,22 @@ struct dt_dart_reserve_ctx {
     const char *alias;
     u32 dev_phandle;
     u32 sid;
+    u64 exclude_base;
+    u64 exclude_size;
     unsigned int count;
 };
 
-static int dt_reserve_dart_mapping_cb(const struct dart_mapping *m, void *cookie)
+static int dt_reserve_dart_range(struct dt_dart_reserve_ctx *ctx, u64 phys, u64 iova, u64 size)
 {
-    struct dt_dart_reserve_ctx *ctx = cookie;
     char name[64];
 
-    snprintf(name, sizeof(name), "%s-dart-%u@%lx", ctx->alias, ctx->sid, m->phys);
-    int mem = dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, m->phys, m->size);
+    snprintf(name, sizeof(name), "%s-dart-%u@%lx", ctx->alias, ctx->sid, phys);
+    int mem = dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, phys, size);
     if (mem < 0)
         return mem;
 
     u32 mem_phandle = fdt_get_phandle(dt, mem);
-    int ret = dt_device_set_reserved_mem(mem, name, ctx->dev_phandle, m->iova, m->size);
+    int ret = dt_device_set_reserved_mem(mem, name, ctx->dev_phandle, iova, size);
     if (ret < 0)
         return ret;
 
@@ -1969,7 +1970,31 @@ static int dt_reserve_dart_mapping_cb(const struct dart_mapping *m, void *cookie
     return 0;
 }
 
-static int dt_reserve_dart_mappings(const char *alias)
+static int dt_reserve_dart_mapping_cb(const struct dart_mapping *m, void *cookie)
+{
+    struct dt_dart_reserve_ctx *ctx = cookie;
+
+    if (ctx->exclude_size) {
+        u64 m_end = m->phys + m->size;
+        u64 ex_end = ctx->exclude_base + ctx->exclude_size;
+
+        if (m->phys < ex_end && m_end > ctx->exclude_base) {
+            int ret = 0;
+            if (m->phys < ctx->exclude_base)
+                ret = dt_reserve_dart_range(ctx, m->phys, m->iova, ctx->exclude_base - m->phys);
+            if (!ret && m_end > ex_end) {
+                u64 off = ex_end - m->phys;
+                ret = dt_reserve_dart_range(ctx, ex_end, m->iova + off, m_end - ex_end);
+            }
+            return ret;
+        }
+    }
+
+    return dt_reserve_dart_range(ctx, m->phys, m->iova, m->size);
+}
+
+static int dt_reserve_dart_mappings_excl(const char *alias, u64 exclude_base, u64 exclude_size,
+                                         bool ignore_disabled)
 {
     const char *fdt_path = fdt_get_alias(dt, alias);
     if (!fdt_path)
@@ -1979,9 +2004,11 @@ static int dt_reserve_dart_mappings(const char *alias)
     if (fdt_node < 0)
         return 0;
 
-    const char *status = fdt_getprop(dt, fdt_node, "status", NULL);
-    if (status && !strcmp(status, "disabled"))
-        return 0;
+    if (!ignore_disabled) {
+        const char *status = fdt_getprop(dt, fdt_node, "status", NULL);
+        if (status && !strcmp(status, "disabled"))
+            return 0;
+    }
 
     u32 dev_phandle = fdt_get_phandle(dt, fdt_node);
     if (!dev_phandle) {
@@ -2034,6 +2061,8 @@ static int dt_reserve_dart_mappings(const char *alias)
             .alias = alias,
             .dev_phandle = dev_phandle,
             .sid = streams[i].sid,
+            .exclude_base = exclude_base,
+            .exclude_size = exclude_size,
             .count = 0,
         };
         int ret = dart_walk_fdt_mappings(dt, streams[i].phandle, streams[i].sid,
@@ -2047,6 +2076,11 @@ static int dt_reserve_dart_mappings(const char *alias)
     }
 
     return 0;
+}
+
+static int dt_reserve_dart_mappings(const char *alias)
+{
+    return dt_reserve_dart_mappings_excl(alias, 0, 0, false);
 }
 
 static int dt_reserve_asc_firmware(const char *adt_path, const char *adt_path_alt,
@@ -2381,6 +2415,19 @@ static int dt_set_display(void)
                                            ARRAY_SIZE(disp_reserved_regions_t602x));
         if (ret)
             return ret;
+    } else if (!fdt_node_check_compatible(dt, 0, "apple,t8142")) {
+        u64 vram_phys, vram_size;
+        if (display_get_vram(&vram_phys, &vram_size))
+            return -1;
+        ret = dt_reserve_dart_mappings_excl("dcp", vram_phys, vram_size, true);
+        if (ret)
+            return ret;
+        ret = dt_set_dcp_firmware("dcp");
+        if (ret)
+            return ret;
+        int disp_node = fdt_path_offset(dt, "disp0");
+        if (disp_node >= 0 && fdt_setprop_string(dt, disp_node, "status", "okay"))
+            return -1;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6022")) {
         /* noop */
     } else {

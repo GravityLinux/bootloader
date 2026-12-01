@@ -119,6 +119,7 @@ struct dart_dev {
     enum dart_type_t type;
     const struct dart_params *params;
     u64 vm_base;
+    u64 dva_base;
 
     u64 *l1[DART_MAX_TTBR_COUNT];
 };
@@ -337,8 +338,10 @@ dart_dev_t *dart_init_adt(const char *path, int instance, int device, bool keep_
             printf("dart: unexpected length of vm-base property: %u\n", len);
         }
     }
-    if (dart->locked)
+    if (dart->locked) {
+        dart->dva_base = dart->vm_base & ~GENMASK(35, 0);
         dart->vm_base &= (1LLU << 36) - 1;
+    }
 
     return dart;
 }
@@ -429,6 +432,14 @@ dart_dev_t *dart_init_fdt(void *dt, u32 phandle, int device, bool keep_pts)
 
     printf("dart: dart %s at 0x%lx is a %s%s\n", name, base, type_s,
            dart->locked ? " (locked)" : "");
+
+    int rlen;
+    const fdt64_t *range = fdt_getprop(dt, node, "apple,dma-range", &rlen);
+    if (range && rlen == 2 * sizeof(*range)) {
+        u64 dma_base = fdt64_ld(range);
+        dart->vm_base = dma_base & GENMASK(35, 0);
+        dart->dva_base = dma_base & ~GENMASK(35, 0);
+    }
 
     return dart;
 }
@@ -552,6 +563,14 @@ int dart_walk_fdt_mappings(void *dt, u32 phandle, u32 sid, dart_walk_cb cb, void
     unsigned int root_shift =
         (type == DART_T8110 && (tcr & DART_T8110_TCR_FOUR_LEVELS)) ? 36 : 25;
 
+    u64 dva_base = 0;
+    if (root_shift == 25) {
+        int rlen;
+        const fdt64_t *range = fdt_getprop(dt, node, "apple,dma-range", &rlen);
+        if (range && rlen == 2 * sizeof(*range))
+            dva_base = fdt64_ld(range) & ~GENMASK(35, 0);
+    }
+
     struct dart_walk_ctx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx)
         return -1;
@@ -566,7 +585,7 @@ int dart_walk_fdt_mappings(void *dt, u32 phandle, u32 sid, dart_walk_cb cb, void
             continue;
 
         u64 root = FIELD_GET(params->ttbr_addr, ttbr) << params->ttbr_shift;
-        ret = dart_walk_table(ctx, root, root_shift, (u64)ttbr_idx << 36);
+        ret = dart_walk_table(ctx, root, root_shift, dva_base | ((u64)ttbr_idx << 36));
     }
 
     if (!ret)
@@ -930,4 +949,9 @@ void dart_shutdown(dart_dev_t *dart)
 u64 dart_vm_base(dart_dev_t *dart)
 {
     return dart->vm_base;
+}
+
+u64 dart_dva_base(dart_dev_t *dart)
+{
+    return dart->dva_base;
 }
