@@ -2067,7 +2067,24 @@ static int dt_reserve_asc_firmware(const char *adt_path, const char *adt_path_al
         bail("ADT: invalid ASC segment ranges for '%s'\n", adt_path);
     unsigned int num_maps = segments_len / sizeof(*seg);
 
-    for (unsigned i = 0; i < num_maps; i++) {
+    u32 names_len = 0;
+    const char *names = adt_getprop(adt, node, "segment-names", &names_len);
+    const char *name = names;
+
+    for (unsigned i = 0; i < num_maps; i++, seg++) {
+        bool is_oslog = false;
+        if (name && name < names + names_len) {
+            size_t rem = names + names_len - name;
+            size_t len = strnlen(name, rem);
+            const char *sep = memchr(name, ';', len);
+            size_t tok_len = sep ? (size_t)(sep - name) : len;
+            is_oslog = tok_len == 8 && !memcmp(name, "__OS_LOG", 8);
+            name = sep ? sep + 1 : NULL;
+        }
+        /* Linux RTKit does not use iBoot's __OS_LOG metadata segment. */
+        if (is_oslog)
+            continue;
+
         u64 iova = (remap ? seg->remap : seg->iova) | base;
 
         char node_name[64];
@@ -2098,8 +2115,6 @@ static int dt_reserve_asc_firmware(const char *adt_path, const char *adt_path_al
         ret = dt_device_add_mem_region(fdt_path, mem_phandle, region_name);
         if (ret < 0)
             return ret;
-
-        seg++;
     }
 
     return 0;
