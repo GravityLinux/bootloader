@@ -42,12 +42,13 @@ int adt_device_prefix_addrs(const char *adt_prefix, int max_devs, int regnum,
         if (strncmp(name, adt_prefix, adt_prefix_len))
             continue;
 
-        if (name[adt_prefix_len] < '0' || name[adt_prefix_len] > '9')
+        char suffix = name[adt_prefix_len];
+        if (suffix != '\0' && (suffix < '0' || suffix > '9'))
             continue;
 
         path[pp] = node;
         devs[count].node = node;
-        devs[count].port = name[adt_prefix_len] - '0';
+        devs[count].port = suffix ? suffix - '0' : 0;
         if (adt_get_reg(adt, path, "reg", regnum, &devs[count++].address, NULL) < 0)
             bail("Error getting /arm-io/%s regs\n", name);
     }
