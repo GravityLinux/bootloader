@@ -490,265 +490,349 @@ static int fdt_set_aux_opp(void *dt, int gpu, const char *prop, const struct aux
     return 0;
 }
 
-static int dt_set_gpu_t8132_adt(void *dt, int gpu, int sgx)
+static const struct fw_version_info *gpu_fw_compat(const struct fw_version_info *fw)
 {
-    ADT_FOREACH_PROPERTY(adt, sgx, prop)
-    {
-        char name[64];
-        size_t len = strnlen(prop->name, sizeof(prop->name));
-        if (len == sizeof(prop->name))
-            bail("ADT: GPU: unterminated property name\n");
-        snprintf(name, sizeof(name), "apple,sgx-%s", prop->name);
-        if (fdt_setprop(dt, gpu, name, prop->value, prop->size & 0x7fffffff))
-            bail("FDT: GPU: failed to preserve %s\n", prop->name);
+    switch (fw->version) {
+        case V12_3_1:
+            return &fw_versions[V12_3];
+        case V13_5B4:
+        case V13_6_1:
+            return &fw_versions[V13_5];
+        default:
+            return fw;
     }
+}
 
-    int arm_io = adt_path_offset(adt, "/arm-io");
-    u32 revision;
-    if (arm_io < 0 || ADT_GETPROP(adt, arm_io, "chip-revision", &revision) < 0)
-        bail("ADT: GPU: missing chip revision\n");
-    if (fdt_setprop_u32(dt, gpu, "apple,chip-revision", revision) ||
-        fdt_setprop_string(dt, gpu, "apple,firmware-build", os_firmware.iboot))
-        return -1;
+static int opp_table_check(const void *dt, int gpu, const char *prop, u32 count, u32 *phandle_out,
+                           bool *existing_out)
+{
+    int len;
+    const fdt32_t *ph = fdt_getprop(dt, gpu, prop, &len);
+    if (!ph || len != sizeof(*ph))
+        return -FDT_ERR_BADVALUE;
+
+    u32 phandle = fdt32_to_cpu(*ph);
+    int table = fdt_node_offset_by_phandle(dt, phandle);
+    if (table < 0)
+        return table;
+
+    u32 found = 0;
+    int child;
+    fdt_for_each_subnode(child, dt, table)
+        found++;
+    if (found != 0 && found != count)
+        return -FDT_ERR_BADVALUE;
+
+    *phandle_out = phandle;
+    *existing_out = (found == count);
     return 0;
 }
 
-/* Per-board G16 inputs the ADT doesn't carry: per-step relative maximum power
- * curves (percent, one entry per voltage group including off), the GPU power
- * limit and the core mask. Boards without an entry get no GPU. */
-struct t8132_gpu_board {
-    const char *target;
-    u32 groups;
-    u32 pwr_calib_a[MAX_PSTATES];
-    u32 pwr_calib_b[MAX_PSTATES];
-    u32 max_power_mw;
-    u32 core_mask;
-    /* Read the enabled cores from the GPU: binned parts differ per unit. Only for boards
-     * where that read is validated; on the mini (J773g) it data-aborts. */
-    bool read_core_mask;
-};
-
-static const struct t8132_gpu_board t8132_gpu_boards[] = {
-    {
-        .target = "J773g", /* Mac mini (M4) */
-        .groups = 11,
-        .pwr_calib_a = {0, 8, 14, 21, 27, 36, 44, 54, 60, 79, 100},
-        .pwr_calib_b = {0, 0, 0, 0, 16, 33, 47, 61, 69, 86, 100},
-        .max_power_mw = 37237,
-        .core_mask = 0x3ff,
-        .read_core_mask = false,
-    },
-    {
-        /* MacBook Air 13" (M4). Observed on this board, like the mini's
-         * row: the curves and the limit are the values macOS gives the GPU
-         * firmware in its init data, read from GPU memory with macOS running
-         * as a guest. The frequency and voltage ladder in that init data
-         * matches this board's ADT. The core mask is read from the GPU at
-         * boot; the value here is only the fallback (cores 1 and 6 fused off
-         * on the first unit, which is also the mask macOS reports there). */
-        .target = "J713",
-        .groups = 10,
-        .pwr_calib_a = {0, 12, 22, 31, 42, 55, 69, 82, 92, 100},
-        .pwr_calib_b = {0, 0, 24, 40, 52, 63, 73, 83, 88, 100},
-        .max_power_mw = 26250,
-        .core_mask = 0x3bd,
-        .read_core_mask = true,
-    },
-};
-
-/* Enabled GPU cores, from the GPU itself (as upstream reads G14X's masks at
- * the same offset). Binned parts differ per unit, so the board value is only
- * a fallback. */
-static u32 t8132_gpu_core_mask(const struct t8132_gpu_board *board)
+static int nth_subnode(const void *dt, int parent, u32 index)
 {
-    int path[8];
-    u64 base, size;
-
-    if (!board->read_core_mask)
-        return board->core_mask;
-    if (adt_path_offset_trace(adt, "/arm-io/sgx", path) < 0 ||
-        adt_get_reg(adt, path, "reg", 0, &base, &size) < 0)
-        return board->core_mask;
-    if (size < 0xe01500 + 4) {
-        printf("FDT: GPU: core mask register outside sgx reg (size %#lx); using %#x\n", size,
-               board->core_mask);
-        return board->core_mask;
+    u32 i = 0;
+    int child;
+    fdt_for_each_subnode(child, dt, parent)
+    {
+        if (i == index)
+            return child;
+        i++;
     }
-    /* Power sgx and its parent domains before touching its MMIO. Enabling is
-     * recursive and a no-op for domains already on; sgx alone reading active is
-     * not enough (J713 aborted here when power-up was skipped for an sgx that
-     * read active; the earlier unconditional enable read fine).
-     * The domains stay on, as the earlier Air loader left them. */
-    int was_active = pmgr_adt_power_is_active("/arm-io/sgx");
-    pmgr_adt_power_enable("/arm-io/sgx");
-    if (pmgr_adt_power_is_active("/arm-io/sgx") != 1) {
-        printf("FDT: GPU: can't power the GPU to read its core mask; using %#x\n", board->core_mask);
-        return board->core_mask;
-    }
-    u32 mask = read32(base + 0xe01500) & 0x3ff;
-    /* G16 isn't G14X: only trust a value that looks like a fused subset of T8132's
-     * ten cores. The board value is one unit's fusing, not a superset. */
-    u32 cores = 0;
-    for (u32 m = mask; m; m &= m - 1)
-        cores++;
-    bool sane = !(mask & ~0x3ffu) && cores >= 8;
-    printf("FDT: GPU: core mask %#x from the GPU (board default %#x, sgx was %s)%s\n", mask,
-           board->core_mask, was_active == 1 ? "on" : was_active == 0 ? "off" : "unknown",
-           sane ? "" : "; implausible, using the board default");
-    return sane ? mask : board->core_mask;
+    return -FDT_ERR_NOTFOUND;
 }
 
-static const struct t8132_gpu_board *t8132_gpu_board(void)
+static int populate_gpu_memory(void *dt, int gpu, int sgx)
 {
-    const char *target = adt_getprop(adt, 0, "target-type", NULL);
-    if (!target)
-        return NULL;
-    for (size_t i = 0; i < ARRAY_SIZE(t8132_gpu_boards); i++)
-        if (!strcmp(target, t8132_gpu_boards[i].target))
-            return &t8132_gpu_boards[i];
-    return NULL;
+    static const struct {
+        const char *adt_name;
+        const char *dt_name;
+    } region_specs[] = {
+        {"gpu-region", "ttbs"},
+        {"gfx-shared-region", "pagetables"},
+        {"gfx-shared-l2-region", "l2"},
+        {"gfx-handoff", "handoff"},
+        {"gfx-data", "firmware"},
+        {"gfx1-data", "firmware-secondary"},
+    };
+
+    size_t region_count = 5;
+    if (fdt_stringlist_search(dt, gpu, "memory-region-names", "firmware-secondary") >= 0)
+        region_count = 6;
+
+    int name_count = fdt_stringlist_count(dt, gpu, "memory-region-names");
+    if (name_count < 0 || (size_t)name_count != region_count)
+        bail("FDT: GPU: unexpected memory-region-names count %d (expected %zu)\n", name_count,
+             region_count);
+
+    int len;
+    const fdt32_t *handles = fdt_getprop(dt, gpu, "memory-region", &len);
+    if (!handles || (size_t)len != region_count * sizeof(*handles))
+        bail("FDT: GPU: invalid memory-region phandle list\n");
+
+    int reserved = fdt_path_offset(dt, "/reserved-memory");
+    if (reserved < 0 || fdt_address_cells(dt, reserved) != 2 || fdt_size_cells(dt, reserved) != 2)
+        bail("FDT: GPU: invalid /reserved-memory node\n");
+
+    u64 bases[ARRAY_SIZE(region_specs)];
+    u64 sizes[ARRAY_SIZE(region_specs)];
+    u32 phandles[ARRAY_SIZE(region_specs)];
+
+    for (size_t i = 0; i < region_count; i++) {
+        char prop[64];
+        snprintf(prop, sizeof(prop), "%s-base", region_specs[i].adt_name);
+        if (ADT_GETPROP(adt, sgx, prop, &bases[i]) < 0)
+            bail("ADT: GPU: missing %s\n", prop);
+        snprintf(prop, sizeof(prop), "%s-size", region_specs[i].adt_name);
+        if (ADT_GETPROP(adt, sgx, prop, &sizes[i]) < 0)
+            bail("ADT: GPU: missing %s\n", prop);
+
+        u64 base = bases[i], size = sizes[i];
+        if (!base || !size || ((base | size) & 0x3fff) || base >= (1ULL << 42) ||
+            size > (1ULL << 42) - base)
+            bail("ADT: GPU: invalid region %s (%#lx+%#lx)\n", region_specs[i].adt_name, base, size);
+
+        int idx = fdt_stringlist_search(dt, gpu, "memory-region-names", region_specs[i].dt_name);
+        if (idx < 0 || (size_t)idx >= region_count)
+            bail("FDT: GPU: missing memory-region-names entry '%s'\n", region_specs[i].dt_name);
+
+        phandles[i] = fdt32_to_cpu(handles[idx]);
+        for (size_t j = 0; j < i; j++) {
+            if (phandles[i] == phandles[j] ||
+                (base < bases[j] + sizes[j] && bases[j] < base + size))
+                bail("FDT: GPU: duplicate or overlapping reserved region '%s'\n",
+                     region_specs[i].dt_name);
+        }
+
+        int node = fdt_node_offset_by_phandle(dt, phandles[i]);
+        if (node < 0 || fdt_parent_offset(dt, node) != reserved)
+            bail("FDT: GPU: invalid reserved-memory target for '%s'\n", region_specs[i].dt_name);
+
+        const void *nomap = fdt_getprop(dt, node, "no-map", &len);
+        if (nomap && len != 0)
+            bail("FDT: GPU: malformed no-map on '%s'\n", region_specs[i].dt_name);
+    }
+
+    for (size_t i = 0; i < region_count; i++) {
+        int node = fdt_node_offset_by_phandle(dt, phandles[i]);
+        if (node < 0)
+            return -1;
+
+        fdt64_t reg[2] = {cpu_to_fdt64(bases[i]), cpu_to_fdt64(sizes[i])};
+        if (fdt_setprop(dt, node, "reg", reg, sizeof(reg)))
+            bail("FDT: GPU: failed to set reg for '%s'\n", region_specs[i].dt_name);
+        if (!fdt_getprop(dt, node, "no-map", NULL) && fdt_setprop_empty(dt, node, "no-map"))
+            bail("FDT: GPU: failed to set no-map for '%s'\n", region_specs[i].dt_name);
+        if (fdt_setprop_string(dt, node, "status", "okay"))
+            bail("FDT: GPU: failed to enable '%s'\n", region_specs[i].dt_name);
+    }
+
+    return 0;
 }
 
-static int dt_set_gpu_t8132_perf(void *dt, int gpu, int sgx,
-                                 const struct t8132_gpu_board *board)
+static int populate_gpu_opps(void *dt, int gpu, int sgx, u32 *clusters_out, u32 *states_out)
 {
-    u32 count, tables, core_len, sram_len;
-    if (ADT_GETPROP(adt, sgx, "perf-state-count", &count) < 0 ||
-        ADT_GETPROP(adt, sgx, "perf-state-table-count", &tables) < 0 ||
-        tables != 1 || count == 0 || count > MAX_PSTATES)
-        bail("ADT: GPU: unsupported M4 performance table geometry\n");
+    u32 raw_states = 0, clusters = 0;
+    if (ADT_GETPROP(adt, sgx, "perf-state-count", &raw_states) < 0 || raw_states < 2 ||
+        raw_states > MAX_PSTATES ||
+        ADT_GETPROP(adt, sgx, "perf-state-table-count", &clusters) < 0 || clusters < 1 ||
+        clusters > MAX_CLUSTERS)
+        bail("ADT: GPU: invalid perf state geometry\n");
+
+    u32 core_len = 0, sram_len = 0;
     const struct perf_state *core = adt_getprop(adt, sgx, "perf-states", &core_len);
     const struct perf_state *sram = adt_getprop(adt, sgx, "perf-states-sram", &sram_len);
-    if (!core || !sram || core_len != count * sizeof(*core) || sram_len != core_len)
-        bail("ADT: GPU: incomplete M4 performance tables\n");
+    size_t expected_len = (size_t)raw_states * clusters * sizeof(*core);
+    if (!core || !sram || core_len != expected_len || sram_len != expected_len)
+        bail("ADT: GPU: incomplete perf-states tables\n");
 
-    fdt32_t freq_a[MAX_PSTATES], freq_b[MAX_PSTATES];
-    fdt32_t index_a[MAX_PSTATES], index_b[MAX_PSTATES];
-    fdt32_t core_voltage[MAX_PSTATES], memory_voltage[MAX_PSTATES];
+    u32 firsts[MAX_PSTATES], high[MAX_PSTATES], low[MAX_PSTATES];
     u32 groups = 0;
-    for (u32 first = 0; first < count;) {
-        u32 last = first, low = first, high = first;
-        while (last + 1 < count && core[last + 1].volt == core[first].volt)
-            last++;
-        for (u32 row = first; row <= last; row++) {
-            if (core[row].freq != sram[row].freq ||
-                sram[row].volt != sram[first].volt || core[row].freq % 1000000)
-                bail("ADT: GPU: inconsistent M4 performance row %u\n", row);
-            if (core[row].freq < core[low].freq)
-                low = row;
-            if (core[row].freq > core[high].freq)
-                high = row;
+    for (u32 first = 0; first < raw_states;) {
+        u32 end = first + 1, hi = first, lo = first;
+        while (end < raw_states && core[end].volt == core[first].volt)
+            end++;
+        for (u32 i = first; i < end; i++) {
+            if (core[i].freq != sram[i].freq || sram[i].volt != sram[first].volt)
+                bail("ADT: GPU: inconsistent core/SRAM perf row %u\n", i);
+            if (core[i].freq > core[hi].freq)
+                hi = i;
+            if (core[i].freq < core[lo].freq)
+                lo = i;
         }
-        if (first && core[first].volt <= core[first - 1].volt)
-            bail("ADT: GPU: unordered M4 voltage steps\n");
-        freq_a[groups] = cpu_to_fdt32(core[high].freq / 1000000);
-        freq_b[groups] = cpu_to_fdt32(core[low].freq / 1000000);
-        index_a[groups] = cpu_to_fdt32(high);
-        index_b[groups] = cpu_to_fdt32(low);
-        core_voltage[groups] = cpu_to_fdt32(core[first].volt);
-        memory_voltage[groups] = cpu_to_fdt32(sram[first].volt);
+        if ((!groups && (core[hi].freq || core[lo].freq)) ||
+            (groups && (core[hi].freq / 1000000 <= core[high[groups - 1]].freq / 1000000 ||
+                        core[lo].freq / 1000000 < core[low[groups - 1]].freq / 1000000)))
+            bail("ADT: GPU: non-monotonic perf ladder at group %u\n", groups);
+        firsts[groups] = first;
+        high[groups] = hi;
+        low[groups] = lo;
         groups++;
-        first = last + 1;
+        first = end;
     }
-    /* Group 0 is the off state; the calibration curves are per group. */
-    if (groups < 2 || core[0].freq != 0)
-        bail("ADT: GPU: M4 performance table has no off state\n");
-    if (groups != board->groups)
-        bail("ADT: GPU: %s has %u voltage steps, its calibration has %u\n", board->target,
-             groups, board->groups);
+    if (groups < 2)
+        bail("ADT: GPU: too few voltage groups (%u)\n", groups);
 
-    fdt32_t rel_a[MAX_PSTATES], rel_b[MAX_PSTATES];
     for (u32 i = 0; i < groups; i++) {
-        rel_a[i] = cpu_to_fdt32(board->pwr_calib_a[i]);
-        rel_b[i] = cpu_to_fdt32(board->pwr_calib_b[i]);
+        for (u32 c = 0; c < clusters; c++) {
+            u32 row = firsts[i] + c * raw_states;
+            if (core[row].volt > UINT32_MAX / 1000 || sram[row].volt > UINT32_MAX / 1000)
+                bail("ADT: GPU: voltage overflow at group %u cluster %u\n", i, c);
+        }
     }
-    size_t size = groups * sizeof(fdt32_t);
-    if (fdt_setprop(dt, gpu, "apple,m4-freq-a", freq_a, size) ||
-        fdt_setprop(dt, gpu, "apple,m4-freq-b", freq_b, size) ||
-        fdt_setprop(dt, gpu, "apple,m4-index-a", index_a, size) ||
-        fdt_setprop(dt, gpu, "apple,m4-index-b", index_b, size) ||
-        fdt_setprop(dt, gpu, "apple,m4-core-voltage", core_voltage, size) ||
-        fdt_setprop(dt, gpu, "apple,m4-memory-voltage", memory_voltage, size) ||
-        fdt_setprop(dt, gpu, "apple,m4-relative-a", rel_a, size) ||
-        fdt_setprop(dt, gpu, "apple,m4-relative-b", rel_b, size) ||
-        fdt_setprop_u32(dt, gpu, "apple,m4-max-power-mw", board->max_power_mw) ||
-        fdt_setprop_u32(dt, gpu, "apple,m4-core-mask", t8132_gpu_core_mask(board)))
-        return -1;
+
+    u32 core_opp_ph = 0;
+    bool core_opp_existing = false;
+    if (opp_table_check(dt, gpu, "operating-points-v2", groups, &core_opp_ph, &core_opp_existing))
+        bail("FDT: GPU: invalid operating-points-v2 table (expected 0 or %u entries)\n", groups);
+
+    u32 cs_len = 0;
+    const struct aux_perf_states *cs = adt_getprop(adt, sgx, "cs-perf-states", &cs_len);
+    bool populate_cs = cs && fdt_getprop(dt, gpu, "apple,cs-opp", NULL);
+    u32 cs_opp_ph = 0, cs_min_uv = 0;
+    bool cs_opp_existing = false;
+    if (populate_cs) {
+        if (cs_len < 24 || cs->dies != 1 || !cs->count || cs->count > MAX_PSTATES ||
+            cs_len != 24 + cs->count * sizeof(struct aux_perf_state))
+            bail("ADT: GPU: invalid cs-perf-states table\n");
+        u64 minimum;
+        memcpy(&minimum, &cs->states[cs->count], sizeof(minimum));
+        if (minimum > UINT32_MAX)
+            bail("ADT: GPU: invalid cs-perf-states min SRAM voltage\n");
+        cs_min_uv = (u32)minimum;
+        for (u32 i = 0; i < cs->count; i++) {
+            if (cs->states[i].volt > UINT32_MAX)
+                bail("ADT: GPU: CS OPP voltage overflow at %u\n", i);
+        }
+        if (opp_table_check(dt, gpu, "apple,cs-opp", cs->count, &cs_opp_ph, &cs_opp_existing))
+            bail("FDT: GPU: invalid apple,cs-opp table (expected 0 or %lu entries)\n", cs->count);
+    }
+
+    /* Write per-SKU scalars on gpu before inserting OPP subnodes. */
+    u32 mcc_mask = 0;
+    if (ADT_GETPROP(adt, sgx, "active-mcc-bit-vector", &mcc_mask) >= 0 && mcc_mask &&
+        fdt_setprop_u32(dt, gpu, "apple,active-mcc-mask", mcc_mask))
+        bail("FDT: GPU: failed to set apple,active-mcc-mask\n");
+    if (populate_cs && fdt_setprop_u32(dt, gpu, "apple,csafr-min-sram-microvolt", cs_min_uv))
+        bail("FDT: GPU: failed to set apple,csafr-min-sram-microvolt\n");
+
+    for (u32 step = 0; step < groups; step++) {
+        u32 i = core_opp_existing ? step : (groups - 1 - step);
+        int table = fdt_node_offset_by_phandle(dt, core_opp_ph);
+        if (table < 0)
+            return -1;
+
+        int child;
+        if (core_opp_existing) {
+            child = nth_subnode(dt, table, i);
+        } else {
+            char name[8];
+            snprintf(name, sizeof(name), "opp%02u", i);
+            child = fdt_add_subnode(dt, table, name);
+        }
+        if (child < 0)
+            bail("FDT: GPU: failed to locate/create core OPP %u\n", i);
+
+        fdt32_t core_uv[MAX_CLUSTERS], sram_uv[MAX_CLUSTERS];
+        for (u32 c = 0; c < clusters; c++) {
+            u32 row = firsts[i] + c * raw_states;
+            core_uv[c] = cpu_to_fdt32(core[row].volt * 1000);
+            sram_uv[c] = cpu_to_fdt32(sram[row].volt * 1000);
+        }
+        fdt32_t idx[2] = {cpu_to_fdt32(high[i]), cpu_to_fdt32(low[i])};
+
+        if (fdt_setprop_u64(dt, child, "opp-hz", core[high[i]].freq) ||
+            fdt_setprop_u64(dt, child, "apple,alternate-opp-hz", core[low[i]].freq) ||
+            fdt_setprop(dt, child, "opp-microvolt", core_uv, clusters * sizeof(*core_uv)) ||
+            fdt_setprop(dt, child, "apple,sram-microvolt", sram_uv, clusters * sizeof(*sram_uv)) ||
+            fdt_setprop(dt, child, "apple,perf-index", idx, sizeof(idx)))
+            bail("FDT: GPU: failed to populate core OPP %u\n", i);
+    }
+
+    if (populate_cs) {
+        for (u32 step = 0; step < cs->count; step++) {
+            u32 i = cs_opp_existing ? step : (cs->count - 1 - step);
+            int table = fdt_node_offset_by_phandle(dt, cs_opp_ph);
+            if (table < 0)
+                return -1;
+
+            int child;
+            if (cs_opp_existing) {
+                child = nth_subnode(dt, table, i);
+            } else {
+                char name[8];
+                snprintf(name, sizeof(name), "opp%02u", i);
+                child = fdt_add_subnode(dt, table, name);
+            }
+            if (child < 0)
+                bail("FDT: GPU: failed to locate/create CS OPP %u\n", i);
+
+            if (fdt_setprop_u64(dt, child, "opp-hz", cs->states[i].freq) ||
+                fdt_setprop_u32(dt, child, "opp-microvolt", (u32)cs->states[i].volt))
+                bail("FDT: GPU: failed to populate CS OPP %u\n", i);
+        }
+    }
+
+    *clusters_out = clusters;
+    *states_out = groups;
     return 0;
 }
 
-/* G16 owns a different initialization graph from G13/G14. Pass the boot
- * firmware's memory contract through without running the older calibration
- * serializer. Linux constructs the G16 graph in its own allocations. */
-static int dt_set_gpu_t8132(void *dt)
+/* Generic GPU DT handoff for modern Apple Silicon GPUs (G16+ / resident
+ * firmware carveout model). Forwards only boot-time and per-unit fused ADT
+ * state: firmware carveout reservations, fused core/CS OPP tables, optional
+ * per-SKU MCC mask, and runtime firmware version metadata. Static SoC
+ * constants live in Linux. */
+static int dt_set_gpu_generic(void *dt)
 {
     int gpu = fdt_path_offset(dt, "gpu");
     if (gpu < 0)
         return 0;
 
-    const struct t8132_gpu_board *board = t8132_gpu_board();
-    if (!board) {
-        printf("FDT: GPU: no power calibration for %s; disabling the GPU\n",
-               (const char *)adt_getprop(adt, 0, "target-type", NULL) ?: "this board");
-        return fdt_setprop_string(dt, gpu, "status", "disabled") ? -1 : 0;
-    }
-
     int sgx = adt_path_offset(adt, "/arm-io/sgx");
     if (sgx < 0)
-        bail("ADT: GPU: missing sgx node\n");
+        bail("ADT: GPU: missing /arm-io/sgx node\n");
 
-    static const struct {
-        const char *adt_name;
-        const char *dt_path;
-    } regions[] = {
-        {"gpu-region", "/reserved-memory/uat-ttbs"},
-        {"gfx-shared-region", "/reserved-memory/uat-pagetables"},
-        {"gfx-shared-l2-region", "/reserved-memory/uat-l2"},
-        {"gfx-handoff", "/reserved-memory/uat-handoff"},
-        {"gfx-data", "/reserved-memory/gpu-firmware"},
-    };
-    for (size_t i = 0; i < ARRAY_SIZE(regions); i++) {
-        if (dt_set_region(dt, sgx, regions[i].adt_name, regions[i].dt_path))
-            return -1;
+    if (!adt_getprop(adt, sgx, "gfx-data-base", NULL)) {
+        printf("ADT: GPU: unsupported chip T%x\n", chip_id);
+        return 0;
     }
 
-    /* Adding properties can move the node. Resolve it after all reservations. */
-    gpu = fdt_path_offset(dt, "gpu");
-    u64 private_base, private_size;
-    if (ADT_GETPROP(adt, sgx, "rtkit-private-vm-region-base", &private_base) < 0 ||
-        ADT_GETPROP(adt, sgx, "rtkit-private-vm-region-size", &private_size) < 0 ||
-        !private_size)
-        bail("ADT: GPU: missing private VM region\n");
+    if (populate_gpu_memory(dt, gpu, sgx))
+        return -1;
 
-    fdt64_t private_vm[2] = {cpu_to_fdt64(private_base), cpu_to_fdt64(private_size)};
-    if (fdt_setprop(dt, gpu, "apple,rtkit-private-vm-region", private_vm, sizeof(private_vm)))
+    gpu = fdt_path_offset(dt, "gpu");
+    if (gpu < 0)
+        bail("FDT: GPU: lost gpu node after memory reservations\n");
+
+    u32 clusters = 0, groups = 0;
+    if (populate_gpu_opps(dt, gpu, sgx, &clusters, &groups))
         return -1;
+
+    gpu = fdt_path_offset(dt, "gpu");
+    if (gpu < 0)
+        bail("FDT: GPU: lost gpu node after OPP population\n");
+
+    const struct fw_version_info *compat = gpu_fw_compat(&os_firmware);
     if (firmware_set_fdt(dt, gpu, "apple,firmware-version", &os_firmware) ||
-        firmware_set_fdt(dt, gpu, "apple,firmware-compat", &os_firmware) ||
-        firmware_set_fdt(dt, gpu, "apple,firmware-abi", &os_firmware))
+        firmware_set_fdt(dt, gpu, "apple,firmware-compat", compat))
         return -1;
-    if (dt_set_gpu_t8132_adt(dt, gpu, sgx) || dt_set_gpu_t8132_perf(dt, gpu, sgx, board))
+    if (os_firmware.iboot && fdt_setprop_string(dt, gpu, "apple,firmware-build", os_firmware.iboot))
         return -1;
     if (fdt_setprop_string(dt, gpu, "status", "okay"))
-        return -1;
+        bail("FDT: GPU: failed to enable gpu node\n");
 
-    printf("FDT: GPU: T8132 firmware memory handoff ready\n");
+    printf("FDT: GPU: T%x DT ready (%u clusters, %u OPP groups)\n", chip_id, clusters, groups);
     return 0;
 }
 
 int dt_set_gpu(void *dt)
 {
-    if (chip_id == T8132)
-        return dt_set_gpu_t8132(dt);
-
     bool has_cs_afr = false;
     int (*calc_power)(u32 count, u32 table_count, const struct perf_state *core,
                       const struct perf_state *sram, const struct aux_perf_states *cs, u32 *max_pwr,
                       float *core_leak, float *sram_leak, float *cs_leak, float *afr_leak);
 
     u32 dies = 1;
-
-    printf("FDT: GPU: Initializing GPU info\n");
 
     switch (chip_id) {
         case T8103:
@@ -771,9 +855,10 @@ int dt_set_gpu(void *dt)
             calc_power = calc_power_t600x;
             break;
         default:
-            printf("ADT: GPU: unsupported chip!\n");
-            return 0;
+            return dt_set_gpu_generic(dt);
     }
+
+    printf("FDT: GPU: Initializing GPU info\n");
 
     int gpu = fdt_path_offset(dt, "gpu");
     if (gpu < 0) {
@@ -949,20 +1034,7 @@ int dt_set_gpu(void *dt)
         return 0;
     }
 
-    const struct fw_version_info *compat;
-
-    switch (os_firmware.version) {
-        case V12_3_1:
-            compat = &fw_versions[V12_3];
-            break;
-        case V13_5B4:
-        case V13_6_1:
-            compat = &fw_versions[V13_5];
-            break;
-        default:
-            compat = &os_firmware;
-            break;
-    }
+    const struct fw_version_info *compat = gpu_fw_compat(&os_firmware);
 
     if (downstream_dtb) {
         if (firmware_set_fdt(dt, gpu, "apple,firmware-version", &os_firmware))
