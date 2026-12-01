@@ -11,6 +11,7 @@
 #include "display.h"
 #include "exception.h"
 #include "firmware.h"
+#include "gapf.h"
 #include "iodev.h"
 #include "isp.h"
 #include "kboot_atc.h"
@@ -3197,6 +3198,7 @@ int kboot_boot(void *kernel)
     usb_init();
     pcie_init();
     dapf_init_all();
+    gapf_disable_all();
 
     printf("Setting SMP mode to WFE...\n");
     smp_set_wfe_mode(true);
