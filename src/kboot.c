@@ -2635,6 +2635,9 @@ static int dt_set_isp_fwdata(void)
     const struct fw_version_info *compat;
 
     switch (os_firmware.version) {
+        case V27_3B1:
+            compat = &fw_versions[V27_2];
+            break;
         case V13_6_1:
             compat = &fw_versions[V13_5];
             break;

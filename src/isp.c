@@ -27,6 +27,7 @@ u64 isp_iova_base(void)
         case T8122:
         case T8132:
         case T8140:
+        case T8142:
             return 0x10000000000;
         default:
             return 0;
@@ -102,6 +103,9 @@ int isp_init(void)
         case T8140:
             heap_top = 0x2200000;
             break;
+        case T8142:
+            heap_top = 0x1700000;
+            break;
         default:
             printf("isp: Unsupported SoC\n");
             return -1;
@@ -117,7 +121,12 @@ int isp_init(void)
     }
     unsigned int count = segments_len / sizeof(*seg);
 
-    heap_iova = seg[count - 1].iova + seg[count - 1].size;
+    heap_iova = 0;
+    for (unsigned int i = 0; i < count; i++) {
+        if (seg[i].iova == UINT64_MAX || seg[i].size > UINT64_MAX - seg[i].iova)
+            continue;
+        heap_iova = max(heap_iova, seg[i].iova + seg[i].size);
+    }
     if (heap_iova >= heap_top) {
         printf("isp: firmware segments end above the heap top\n");
         return -1;
