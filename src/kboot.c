@@ -1824,6 +1824,34 @@ static int dt_carveout_reserved_regions(const char *dcp_alias, const char *disp_
     if (node < 0)
         bail("ADT: '/chosen/carveout-memory-map' not found\n");
 
+    /*
+     * On A18 and M5+, iBoot places the coprocessor's __SHARED_DATA_RW firmware
+     * segment at the tail of a DCP data carveout (such as region-id-50/73/88),
+     * mapped at a separate DART IOVA from the preceding data prefix. Because
+     * dt_add_reserved_regions() expects one contiguous DART mapping per
+     * carveout and the trailing segment is reserved separately from
+     * segment-ranges, look up the coprocessor's segment-ranges here so we can
+     * trim any carveout whose tail matches a firmware segment. On earlier SoCs
+     * where a segment covers the entire carveout (phys == paddr), this is a
+     * no-op.
+     */
+    const struct adt_segment_ranges *segments = NULL;
+    u32 seg_count = 0;
+    char dcp_adt_path[48];
+    snprintf(dcp_adt_path, sizeof(dcp_adt_path), "/arm-io/%s", dcp_alias);
+    int dcp_adt_node = adt_path_offset(adt, dcp_adt_path);
+    if (dcp_adt_node < 0 && !strcmp(dcp_alias, "dcp"))
+        dcp_adt_node = adt_path_offset(adt, "/arm-io/dcp0");
+    if (dcp_adt_node >= 0) {
+        u32 seg_len;
+        const struct adt_segment_ranges *prop =
+            adt_getprop(adt, dcp_adt_node, "segment-ranges", &seg_len);
+        if (prop && seg_len >= sizeof(*prop) && !(seg_len % sizeof(*prop))) {
+            segments = prop;
+            seg_count = seg_len / sizeof(*prop);
+        }
+    }
+
     /* read physical addresses of reserved memory regions */
     /* do this up front to avoid errors after modifying the DT */
     for (unsigned i = 0; i < num_maps; i++) {
@@ -1841,6 +1869,18 @@ static int dt_carveout_reserved_regions(const char *dcp_alias, const char *disp_
 
         region[i].paddr = phys_map[0];
         region[i].size = phys_map[1];
+
+        // Trim a trailing firmware segment if necessary
+        for (u32 j = 0; j < seg_count; j++) {
+            if (!segments[j].size)
+                continue;
+            u64 seg_end = segments[j].phys + ALIGN_UP(segments[j].size, SZ_16K);
+            if (segments[j].phys > region[i].paddr &&
+                seg_end == region[i].paddr + region[i].size) {
+                region[i].size = segments[j].phys - region[i].paddr;
+                break;
+            }
+        }
     }
 
     return dt_add_reserved_regions(dcp_alias, disp_alias, piodma_alias, "apple,asc-mem", maps,
