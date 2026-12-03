@@ -8,7 +8,7 @@ from proxyclient.m1n1.loadobjs import tool_output_lines
 
 
 # pylint: disable=redefined-outer-name
-def test_tool_output_lines(fx_toolchain, fx_asm_object, fx_loadobjs_nm_output):
+def test_tool_output_lines(fx_host_locale, fx_toolchain, fx_asm_object, fx_loadobjs_nm_output):
     """Test nm tool"""
     output = "".join(
         tool_output_lines(fx_toolchain.NM, "-g", fx_asm_object.elffile)
@@ -31,7 +31,7 @@ def test_tool_output_lines_exception(capfd: pytest.CaptureFixture[str], fx_toolc
         assert error_message == fx_loadobjs_nm_error["gcc"]
 
 
-def test_run_tool(capfd: pytest.CaptureFixture[str], fx_toolchain, fx_asm_object, fx_loadobjs_nm_output):
+def test_run_tool(capfd: pytest.CaptureFixture[str], fx_host_locale, fx_toolchain, fx_asm_object, fx_loadobjs_nm_output):
     """Test nm tool"""
     run_tool(fx_toolchain.NM, "-g", fx_asm_object.elffile)
     output, _ = capfd.readouterr()

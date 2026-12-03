@@ -11,9 +11,14 @@ __all__ = ["LinkedProgram"]
 
 _toolchain = Toolchain()
 
+def _tool_env():
+    # Use the C locale so that tool output does not change with the host
+    # locale (nm symbol order, translated messages, non-ASCII characters).
+    return dict(os.environ, LC_ALL="C")
+
 def tool_output_lines(progname, *args):
     with subprocess.Popen([progname] + list(args),
-            stdout=subprocess.PIPE) as proc:
+            stdout=subprocess.PIPE, env=_tool_env()) as proc:
         for line in proc.stdout:
             yield line.decode("ascii")
         proc.wait()
@@ -21,7 +26,7 @@ def tool_output_lines(progname, *args):
             raise Exception(f"{progname} (args: {args}) exited with status {proc.returncode}")
 
 def run_tool(progname, *args, silent=False):
-    subprocess.check_call([progname] + list(args),
+    subprocess.check_call([progname] + list(args), env=_tool_env(),
                         stdout=subprocess.DEVNULL if silent else None)
 
 
