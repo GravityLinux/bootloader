@@ -51,6 +51,10 @@ const void *adt_getprop_by_offset(const void *adt, int offset, const char **name
 const void *adt_getprop(const void *adt, int nodeoffset, const char *name, u32 *lenp);
 int adt_setprop(void *adt, int nodeoffset, const char *name, void *value, size_t len);
 int adt_getprop_copy(const void *adt, int nodeoffset, const char *name, void *out, size_t len);
+bool adt_getprop_exact(const void *adt, int nodeoffset, const char *name, void *out,
+                       size_t expected_len);
+int adt_find_phandle_path(const void *adt, const char *root_path, u32 phandle, int *adt_path,
+                          size_t max_depth, char *path_buf, size_t path_buf_size);
 
 #define ADT_GETPROP(adt, nodeoffset, name, val)                                                    \
     adt_getprop_copy(adt, nodeoffset, name, (val), sizeof(*(val)))
