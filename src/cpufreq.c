@@ -8,7 +8,6 @@
 #include "utils.h"
 
 #define CLUSTER_PSTATE 0x20020
-#define CLUSTER_CPM    0x40000
 
 #define CLUSTER_PSTATE_FIXED_FREQ_PLL_RECLOCK BIT(42)
 #define CLUSTER_PSTATE_BUSY                   BIT(31)
@@ -72,7 +71,9 @@ static u32 pstate_reg_to_pstate(u64 val)
         case T6034:
         case T8122:
         case T8132:
+        case T8140:
         case T6040:
+        case T6041:
             return FIELD_GET(CLUSTER_PSTATE_DESIRED1, val);
         default:
             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
@@ -115,7 +116,9 @@ static int set_pstate(const struct cluster_t *cluster, uint32_t pstate)
             case T6034:
             case T8122:
             case T8132:
+            case T8140:
             case T6040:
+            case T6041:
                 val &= ~CLUSTER_PSTATE_DESIRED1;
                 val |= CLUSTER_PSTATE_SET | FIELD_PREP(CLUSTER_PSTATE_DESIRED1, pstate);
                 break;
@@ -217,7 +220,9 @@ int cpufreq_init_cluster(const struct cluster_t *cluster, const struct feat_t *f
             write64(cluster->base + 0x440f8, 1);
             break;
         case T8132:
+        case T8140:
         case T6040:
+        case T6041:
             /* Write to 0x440f8 serrors in raw boot mode */
             break;
         default:
@@ -381,72 +386,18 @@ static const struct cluster_t t6030_clusters[] = {
     {},
 };
 
+static const struct cluster_t t8132_clusters[] = {
+    {"ECPU0", 0x210e00000, false, 1, 5},
+    {"PCPU0", 0x211e00000, true, 1, 6},
+    {},
+};
+
 static const struct cluster_t t6040_clusters[] = {
     {"ECPU0", 0x210e00000, false, 1, 5},
     {"PCPU0", 0x211e00000, true, 1, 6},
     {"PCPU1", 0x212e00000, true, 1, 6},
     {},
 };
-
-/* Read bases from ADT */
-static struct cluster_t t8132_clusters[] = {
-    {"ECPU0", 0, false, 1, 5},
-    {"PCPU0", 0, true, 1, 6},
-    {},
-};
-
-static const struct cluster_t *cpufreq_get_t8132_clusters(void)
-{
-    int cpus = adt_path_offset(adt, "/cpus");
-    u32 count;
-    u64 bases[2] = {0};
-
-    if (cpus < 0 || ADT_GETPROP(adt, cpus, "cpu-cluster-count", &count) < 0 || count != 2) {
-        printf("cpufreq: Invalid T8132 CPU cluster count\n");
-        return NULL;
-    }
-
-    int node = cpus;
-    ADT_FOREACH_CHILD(adt, node)
-    {
-        u32 id;
-        char type[2];
-        u64 cpm[2];
-
-        /* The CPU nodes carry physical CPM apertures, not arm-io-relative regs. */
-        if (ADT_GETPROP(adt, node, "cluster-id", &id) < 0 || id >= count ||
-            ADT_GETPROP_ARRAY(adt, node, "cluster-type", type) < 0 || type[1] ||
-            type[0] != (id ? 'P' : 'E') || ADT_GETPROP_ARRAY(adt, node, "cpm-impl-reg", cpm) < 0 ||
-            cpm[0] < CLUSTER_CPM || (cpm[0] & 0xffff) || cpm[1] < 0x8410 ||
-            cpm[0] > UINT64_MAX - cpm[1]) {
-            printf("cpufreq: Invalid T8132 CPU cluster aperture\n");
-            return NULL;
-        }
-
-        /*
-         * CPM starts at cluster +0x40000 on the captured J713/J773g ADTs.
-         * This gives the same DVFS base (+0x20000) used by the T8132 Linux DT.
-         * +0x8410 covers the last inherited CPM feature register (+0x8408).
-         */
-        u64 base = cpm[0] - CLUSTER_CPM;
-        if (bases[id] && bases[id] != base) {
-            printf("cpufreq: Inconsistent T8132 cluster %u apertures\n", id);
-            return NULL;
-        }
-        bases[id] = base;
-    }
-
-    if (!bases[0] || !bases[1] || bases[0] == bases[1]) {
-        printf("cpufreq: Missing or overlapping T8132 clusters\n");
-        return NULL;
-    }
-
-    /* Publish only after validating every CPU node, before any cluster writes. */
-    for (u32 i = 0; i < count; i++)
-        t8132_clusters[i].base = bases[i];
-
-    return t8132_clusters;
-}
 
 const struct cluster_t *cpufreq_get_clusters(void)
 {
@@ -489,8 +440,10 @@ const struct cluster_t *cpufreq_get_clusters(void)
         case T6034:
             return t6031_clusters;
         case T8132:
-            return cpufreq_get_t8132_clusters();
+        case T8140:
+            return t8132_clusters;
         case T6040:
+        case T6041:
             return t6040_clusters;
         default:
             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
@@ -615,7 +568,9 @@ const struct feat_t *cpufreq_get_features(void)
         case T6034:
             return t6030_features;
         case T8132:
+        case T8140:
         case T6040:
+        case T6041:
             return t8132_features;
         default:
             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
