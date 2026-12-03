@@ -15,6 +15,7 @@
 #include "iodev.h"
 #include "isp.h"
 #include "kboot_atc.h"
+#include "kboot_audio.h"
 #include "kboot_utils.h"
 #include "malloc.h"
 #include "mcc.h"
@@ -3164,6 +3165,8 @@ int kboot_prepare_dt(void *fdt)
     if (dt_set_nvram())
         return -1;
     if (dt_set_ipd())
+        return -1;
+    if (kboot_setup_audio(dt))
         return -1;
     if (dt_disable_missing_devs("usb-drd", "usb@", 8))
         return -1;
