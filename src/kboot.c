@@ -2355,7 +2355,8 @@ static int dt_set_display(void)
                                                    ARRAY_SIZE(dcpext_reserved_regions_t600x[n]));
             }
         }
-    } else if (!fdt_node_check_compatible(dt, 0, "apple,t6041") ||
+    } else if (!fdt_node_check_compatible(dt, 0, "apple,t6040") ||
+               !fdt_node_check_compatible(dt, 0, "apple,t6041") ||
                !fdt_node_check_compatible(dt, 0, "apple,t6020") ||
                !fdt_node_check_compatible(dt, 0, "apple,t6021")) {
         ret = dt_carveout_reserved_regions("dcp", "disp0", "disp0_piodma",
@@ -2378,6 +2379,7 @@ static int dt_set_display(void)
      */
     if (!fdt_node_check_compatible(dt, 0, "apple,t8112") ||
         !fdt_node_check_compatible(dt, 0, "apple,t8132") ||
+        !fdt_node_check_compatible(dt, 0, "apple,t6040") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6041") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6020") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6021") ||
