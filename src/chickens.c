@@ -112,6 +112,7 @@ const struct midr_part_features features_m3 = {
 const struct midr_part_features features_m4 = {
     .sleep_mode = SLEEP_NONE, // XXX probably new mode required
     .fast_ipi = true,
+    .siq_cfg = true,
     .actlr_el2 = true,
     .sme_enabled = true,
     .sapt = true,
