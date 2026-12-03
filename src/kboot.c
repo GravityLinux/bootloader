@@ -2016,8 +2016,8 @@ static int dt_reserve_dart_mappings_excl(const char *alias, u64 exclude_base, u6
         if (!ret)
             ret = fdt_setprop_u32(dt, fdt_node, "phandle", dev_phandle);
         if (ret)
-            bail("FDT: couldn't set '%s.phandle' property: %d\n", fdt_path, ret);
-        fdt_node = fdt_path_offset(dt, fdt_path);
+            bail("FDT: couldn't set '%s.phandle' property: %d\n", alias, ret);
+        fdt_node = fdt_path_offset(dt, alias);
         if (fdt_node < 0)
             return -1;
     }
@@ -3178,7 +3178,7 @@ int kboot_prepare_dt(void *fdt)
     dt_bufsize = fdt_totalsize(fdt);
     assert(dt_bufsize);
 
-    dt_bufsize += 6 * SZ_16K; // Add 96K of buffer for modifications
+    dt_bufsize += 16 * SZ_16K; // Add 256K of buffer for modifications
     dt = memalign(DT_ALIGN, dt_bufsize);
 
     if (fdt_open_into(fdt, dt, dt_bufsize) < 0)
