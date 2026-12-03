@@ -111,7 +111,25 @@ void smp_secondary_prep_el3(void)
     return;
 }
 
-static void smp_start_cpu(int index, int die, int cluster, int core, u64 impl, u64 cpu_start_base)
+struct adt_function_enable_core {
+    u32 phandle;
+    char four_cc[4];
+    u32 mask;
+};
+
+static u32 smp_cpu_core_mask(int cpu_node, u8 cluster, u8 core)
+{
+    struct adt_function_enable_core fn;
+
+    if (adt_getprop_copy(adt, cpu_node, "function-enable_core", &fn, sizeof(fn)) == sizeof(fn) &&
+        fn.mask)
+        return fn.mask;
+
+    return BIT(4 * cluster + core);
+}
+
+static void smp_start_cpu(int index, int die, int cluster, int core, u32 core_mask, u64 impl,
+                          u64 cpu_start_base)
 {
     int i;
 
@@ -158,7 +176,7 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u64 impl, u
 
     // Some kind of system level startup/status bit
     // Without this, IRQs don't work
-    write32(cpu_start_base + 0x4, 1 << (4 * cluster + core));
+    write32(cpu_start_base + 0x4, core_mask);
 
     // Actually start the core
     write32(cpu_start_base + 0x8 + 4 * cluster, 1 << core);
@@ -179,8 +197,8 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u64 impl, u
     _reset_stack_el1 = dummy_stack_el1 + DUMMY_STACK_SIZE;
 }
 
-static void smp_stop_cpu(int index, int die, int cluster, int core, u64 impl, u64 cpu_start_base,
-                         bool deep_sleep)
+static void smp_stop_cpu(int index, int die, int cluster, int core, u32 core_mask, u64 impl,
+                         u64 cpu_start_base, bool deep_sleep)
 {
     int i;
 
@@ -195,7 +213,7 @@ static void smp_stop_cpu(int index, int die, int cluster, int core, u64 impl, u6
     cpu_start_base += die * PMGR_DIE_OFFSET;
 
     // Request CPU stop
-    write32(cpu_start_base + 0x0, 1 << (4 * cluster + core));
+    write32(cpu_start_base + 0x0, core_mask);
 
     u64 dsleep = deep_sleep;
     // Put the CPU to sleep
@@ -389,8 +407,9 @@ void smp_start_secondaries(void)
         u8 core = FIELD_GET(CPU_REG_CORE, reg);
         u8 cluster = FIELD_GET(CPU_REG_CLUSTER, reg);
         u8 die = FIELD_GET(CPU_REG_DIE, reg);
+        u32 core_mask = smp_cpu_core_mask(cpu_node, cluster, core);
 
-        smp_start_cpu(i, die, cluster, core, cpu_impl_reg[0], pmgr_reg + cpu_start_off);
+        smp_start_cpu(i, die, cluster, core, core_mask, cpu_impl_reg[0], pmgr_reg + cpu_start_off);
     }
 }
 
@@ -428,8 +447,10 @@ void smp_stop_secondaries(bool deep_sleep)
         u8 core = FIELD_GET(CPU_REG_CORE, reg);
         u8 cluster = FIELD_GET(CPU_REG_CLUSTER, reg);
         u8 die = FIELD_GET(CPU_REG_DIE, reg);
+        u32 core_mask = smp_cpu_core_mask(node, cluster, core);
 
-        smp_stop_cpu(i, die, cluster, core, cpu_impl_reg[0], pmgr_reg + cpu_start_off, deep_sleep);
+        smp_stop_cpu(i, die, cluster, core, core_mask, cpu_impl_reg[0], pmgr_reg + cpu_start_off,
+                     deep_sleep);
     }
 }
 
