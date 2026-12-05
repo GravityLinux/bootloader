@@ -586,6 +586,44 @@ static int populate_gpu_memory(void *dt, int gpu, int sgx)
         if (ADT_GETPROP(adt, sgx, prop, &sizes[i]) < 0)
             bail("ADT: GPU: missing %s\n", prop);
 
+        /* On G17G (M5), the GPU ASC's 0x8000-byte RTKit crashlog follows
+         * gfx-data-size / gfx1-data-size in the ASC's segment-ranges. */
+        const char *asc_paths[2] = {NULL, NULL};
+        if (!strcmp(region_specs[i].adt_name, "gfx-data")) {
+            asc_paths[0] = "/arm-io/gfx-asc";
+            asc_paths[1] = "/arm-io/gfx-asc/iop-gfx-nub";
+        } else if (!strcmp(region_specs[i].adt_name, "gfx1-data")) {
+            asc_paths[0] = "/arm-io/gfx1-asc";
+            asc_paths[1] = "/arm-io/gfx1-asc/iop-gfx1-nub";
+        }
+        for (size_t k = 0; k < 2 && asc_paths[k]; k++) {
+            int asc = adt_path_offset(adt, asc_paths[k]);
+            if (asc < 0)
+                continue;
+            u32 slen = 0;
+            const struct adt_segment_ranges *segs =
+                adt_getprop(adt, asc, "segment-ranges", &slen);
+            if (!segs || slen < sizeof(*segs) || (slen % sizeof(*segs)))
+                continue;
+            u32 nsegs = slen / sizeof(*segs);
+            bool extended = true;
+            while (extended) {
+                extended = false;
+                u64 end = bases[i] + sizes[i];
+                for (u32 s = 0; s < nsegs; s++) {
+                    u64 sz = ALIGN_UP(segs[s].size, SZ_16K);
+                    if (segs[s].size && segs[s].phys >= bases[i] && segs[s].phys <= end &&
+                        segs[s].phys + sz > end) {
+                        printf("FDT: GPU: extending %s %#lx -> %#lx from %s seg %u\n",
+                               region_specs[i].dt_name, sizes[i],
+                               (segs[s].phys + sz) - bases[i], asc_paths[k], s);
+                        sizes[i] = (segs[s].phys + sz) - bases[i];
+                        extended = true;
+                    }
+                }
+            }
+        }
+
         u64 base = bases[i], size = sizes[i];
         if (!base || !size || ((base | size) & 0x3fff) || base >= (1ULL << 42) ||
             size > (1ULL << 42) - base)

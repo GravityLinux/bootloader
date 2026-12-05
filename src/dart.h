@@ -40,5 +40,6 @@ typedef int (*dart_walk_cb)(const struct dart_mapping *mapping, void *cookie);
 int dart_walk_fdt_mappings(void *dt, u32 phandle, u32 sid, dart_walk_cb cb, void *cookie);
 void dart_shutdown(dart_dev_t *dart);
 u64 dart_vm_base(dart_dev_t *dart);
+u64 dart_dva_base(dart_dev_t *dart);
 
 #endif
