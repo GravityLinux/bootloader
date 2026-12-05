@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """m1n1 tests common fixtures"""
 
+import locale
+
 import pytest
 
 from proxyclient.m1n1.asm import ARMAsm
 from proxyclient.m1n1.toolchain import Toolchain
 
 CODE_LOCATION = 0x1238
+
+# UTF-8 locales that do not sort like the C locale
+UTF8_LOCALES = ("en_US.UTF-8", "en_GB.UTF-8", "en_AU.UTF-8", "de_DE.UTF-8")
 
 INPUT_CODE = """
     ldr x0, =0xDEADBEEF
@@ -113,3 +118,23 @@ def fx_loadobjs_nm_error():
 def fx_toolchain():
     """Return toolchain"""
     return Toolchain()
+
+
+@pytest.fixture(params=["C", "UTF-8"])
+def fx_host_locale(request, monkeypatch):
+    """Set LC_ALL to the C locale, or to an installed UTF-8 locale"""
+    if request.param == "C":
+        monkeypatch.setenv("LC_ALL", "C")
+        return "C"
+    saved = locale.setlocale(locale.LC_COLLATE)
+    try:
+        for name in UTF8_LOCALES:
+            try:
+                locale.setlocale(locale.LC_COLLATE, name)
+            except locale.Error:
+                continue
+            monkeypatch.setenv("LC_ALL", name)
+            return name
+    finally:
+        locale.setlocale(locale.LC_COLLATE, saved)
+    pytest.skip("no UTF-8 locale installed")
