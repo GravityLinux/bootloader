@@ -1584,6 +1584,31 @@ static int dt_get_or_add_reserved_mem(const char *node_name, const char *compat,
 
     int node = fdt_subnode_offset(dt, resv_node, node_name);
     if (node < 0) {
+        /*
+         * Reuse an existing reserved-memory node with the exact same address,
+         * size, compatible, and no-map attributes so shared firmware regions
+         * (e.g. dcp and dcpext sharing __TEXT) do not emit duplicate
+         * overlapping /reserved-memory entries.
+         */
+        int sub;
+        fdt_for_each_subnode(sub, dt, resv_node) {
+            int rlen = 0;
+            const u64 *rprop = fdt_getprop(dt, sub, "reg", &rlen);
+            if (!rprop || rlen != 2 * sizeof(u64))
+                continue;
+            if (fdt64_ld(&rprop[0]) != paddr || fdt64_ld(&rprop[1]) != size)
+                continue;
+            bool sub_nomap = fdt_getprop(dt, sub, "no-map", NULL) != NULL;
+            if (sub_nomap != nomap)
+                continue;
+            const char *sub_compat = fdt_getprop(dt, sub, "compatible", NULL);
+            if (!sub_compat || strcmp(sub_compat, compat) != 0)
+                continue;
+            node = sub;
+            break;
+        }
+    }
+    if (node < 0) {
         node = fdt_add_subnode(dt, resv_node, node_name);
         if (node < 0)
             bail("FDT: failed to add node '%s' to  '/reserved-memory'\n", node_name);
@@ -2292,23 +2317,23 @@ static struct disp_mapping disp_reserved_regions_t602x[] = {
     {"region-id-157", "region157", true, true, false},
 };
 
-/* Export opaque display power-LUT properties from /arm-io/disp0 when present,
+/* Export opaque display power-LUT properties from /arm-io/disp* when present,
  * so the DCP driver can serve them back to firmware without embedding per-panel
  * calibration tables. */
-static int dt_set_display_provider_properties(void)
+static int dt_set_display_provider_properties_one(const char *adt_path, const char *fdt_alias)
 {
-    int anode = adt_path_offset(adt, "/arm-io/disp0");
+    int anode = adt_path_offset(adt, adt_path);
     if (anode < 0)
         return 0;
 
-    int dcp = fdt_path_offset(dt, "dcp");
+    int dcp = fdt_path_offset(dt, fdt_alias);
     if (dcp < 0)
         return 0;
 
     ADT_FOREACH_PROPERTY(adt, anode, prop)
     {
         if (strnlen(prop->name, sizeof(prop->name)) == sizeof(prop->name))
-            bail("DCP: unterminated disp0 property name\n");
+            bail("DCP: unterminated %s property name\n", adt_path);
         if (strncmp(prop->name, "power-lut-", 10))
             continue;
 
@@ -2316,18 +2341,39 @@ static int dt_set_display_provider_properties(void)
         if (!size || size > 4096)
             bail("DCP: invalid display provider property %s (%u bytes)\n", prop->name, size);
 
-        dcp = fdt_path_offset(dt, "dcp");
+        dcp = fdt_path_offset(dt, fdt_alias);
         if (dcp < 0)
-            bail("DCP: lost dcp node\n");
+            bail("DCP: lost %s node\n", fdt_alias);
 
         int child = fdt_subnode_offset(dt, dcp, "apple,provider-properties");
         if (child == -FDT_ERR_NOTFOUND)
             child = fdt_add_subnode(dt, dcp, "apple,provider-properties");
         if (child < 0)
-            bail("DCP: cannot create provider properties node\n");
+            bail("DCP: cannot create provider properties node for %s\n", fdt_alias);
 
         if (fdt_setprop(dt, child, prop->name, prop->value, size) < 0)
             bail("DCP: cannot export display provider property %s\n", prop->name);
+    }
+
+    return 0;
+}
+
+static int dt_set_display_provider_properties(void)
+{
+    static const struct {
+        const char *adt_path;
+        const char *fdt_alias;
+    } providers[] = {
+        {"/arm-io/disp0", "dcp"},
+        {"/arm-io/dispext0", "dcpext0"},
+        {"/arm-io/dispext1", "dcpext1"},
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(providers); i++) {
+        int ret = dt_set_display_provider_properties_one(providers[i].adt_path,
+                                                         providers[i].fdt_alias);
+        if (ret < 0)
+            return ret;
     }
 
     return 0;
@@ -2443,6 +2489,7 @@ static int dt_set_display(void)
      */
     if (!fdt_node_check_compatible(dt, 0, "apple,t8112") ||
         !fdt_node_check_compatible(dt, 0, "apple,t8132") ||
+        !fdt_node_check_compatible(dt, 0, "apple,t8142") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6040") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6041") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6020") ||
