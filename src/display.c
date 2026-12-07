@@ -249,7 +249,8 @@ const display_config_t *display_get_config(void)
 
     if (adt_is_compatible(adt, 0, "J473AP"))
         conf = &display_config_m2;
-    else if (adt_is_compatible(adt, 0, "J474sAP") || adt_is_compatible(adt, 0, "J475cAP"))
+    else if (adt_is_compatible(adt, 0, "J474sAP") || adt_is_compatible(adt, 0, "J475cAP") ||
+             adt_is_compatible(adt, 0, "J773sAP"))
         conf = &display_config_m2_pro_max;
     else if (adt_is_compatible(adt, 0, "J180dAP") || adt_is_compatible(adt, 0, "J475dAP"))
         conf = &display_config_m2_ultra;
