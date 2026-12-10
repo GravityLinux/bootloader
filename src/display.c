@@ -90,6 +90,19 @@ static const display_config_t display_config_m2_pro_max = {
     .dptx_phy = "/arm-io/lpdptx-phy0",
 };
 
+/* The M4 Pro Mac mini drives its HDMI port from dcpext1 (dcp-index 2). */
+static const display_config_t display_config_m4_pro_mini = {
+    .dcp = "/arm-io/dcpext1",
+    .dcp_dart = "/arm-io/dart-dcpext1",
+    .disp_dart = "/arm-io/dart-dispext1",
+    .pmgr_dev = "DISPEXT1_CPU0",
+    .dcp_alias = "dcpext1",
+    .dcp_index = 2,
+    .num_dptxports = 2,
+    .dp2hdmi_gpio = "/arm-io/dp2hdmi-gpio0",
+    .dptx_phy = "/arm-io/lpdptx-phy0",
+};
+
 static const display_config_t display_config_m2_ultra = {
     .dcp = "/arm-io/dcpext4",
     .dcp_dart = "/arm-io/dart-dcpext4",
@@ -251,6 +264,8 @@ const display_config_t *display_get_config(void)
         conf = &display_config_m2;
     else if (adt_is_compatible(adt, 0, "J474sAP") || adt_is_compatible(adt, 0, "J475cAP"))
         conf = &display_config_m2_pro_max;
+    else if (adt_is_compatible(adt, 0, "J773sAP"))
+        conf = &display_config_m4_pro_mini;
     else if (adt_is_compatible(adt, 0, "J180dAP") || adt_is_compatible(adt, 0, "J475dAP"))
         conf = &display_config_m2_ultra;
     else
