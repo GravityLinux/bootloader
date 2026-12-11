@@ -1581,6 +1581,34 @@ static int dt_device_set_reserved_mem_from_dart(int node, dart_dev_t *dart, cons
     return dt_device_set_reserved_mem(node, name, phandle, iova, size);
 }
 
+/*
+ * Find an existing /reserved-memory subnode with identical address, size,
+ * compatible, and no-map attributes so shared firmware regions (e.g. dcp and
+ * dcpext sharing __TEXT) do not emit duplicate overlapping entries.
+ */
+static int dt_find_reserved_mem(int resv_node, const char *compat, bool nomap, u64 paddr,
+                                size_t size)
+{
+    int sub;
+    fdt_for_each_subnode(sub, dt, resv_node) {
+        int rlen = 0;
+        const fdt64_t *rprop = fdt_getprop(dt, sub, "reg", &rlen);
+        if (!rprop || rlen != 2 * sizeof(*rprop))
+            continue;
+        if (fdt64_ld(&rprop[0]) != paddr || fdt64_ld(&rprop[1]) != size)
+            continue;
+        bool sub_nomap = fdt_getprop(dt, sub, "no-map", NULL) != NULL;
+        if (sub_nomap != nomap)
+            continue;
+        const char *sub_compat = fdt_getprop(dt, sub, "compatible", NULL);
+        if (!sub_compat || strcmp(sub_compat, compat) != 0)
+            continue;
+        return sub;
+    }
+
+    return -FDT_ERR_NOTFOUND;
+}
+
 static int dt_get_or_add_reserved_mem(const char *node_name, const char *compat, bool nomap,
                                       u64 paddr, size_t size)
 {
@@ -1590,6 +1618,8 @@ static int dt_get_or_add_reserved_mem(const char *node_name, const char *compat,
         bail("FDT: '/reserved-memory' not found\n");
 
     int node = fdt_subnode_offset(dt, resv_node, node_name);
+    if (node < 0)
+        node = dt_find_reserved_mem(resv_node, compat, nomap, paddr, size);
     if (node < 0) {
         node = fdt_add_subnode(dt, resv_node, node_name);
         if (node < 0)
