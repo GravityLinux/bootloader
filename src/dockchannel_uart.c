@@ -163,6 +163,10 @@ static ssize_t dockchannel_uart_iodev_read(void *opaque, void *buf, size_t len)
 static ssize_t dockchannel_uart_iodev_write(void *opaque, const void *buf, size_t len)
 {
     UNUSED(opaque);
+
+    if (!uart_base)
+        return -1;
+
     return dockchannel_uart_write(buf, len);
 }
 

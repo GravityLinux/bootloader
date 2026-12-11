@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include "../config.h"
 #include "adt.h"
 #include "chickens.h"
 #include "dockchannel_uart.h"
@@ -26,7 +27,8 @@ void m1n1_main(void);
 extern char _bss_start[0];
 extern char _bss_end[0];
 
-#define R_AARCH64_RELATIVE 1027
+#define R_AARCH64_RELATIVE       1027
+#define CSR_UNAUTHENTICATED_ROOT BIT(11)
 
 void apply_rela(uint64_t base, struct rela_entry *rela_start, struct rela_entry *rela_end)
 {
@@ -158,6 +160,22 @@ void dump_boot_args(struct boot_args *ba)
     }
 }
 
+static bool should_init_dockchannel_uart(void)
+{
+#ifdef USE_DEBUG_USB
+    return true;
+#else
+    int node = adt_path_offset(adt, "/chosen/asmb");
+    u64 lp_sip0 = 0;
+
+    if (node >= 0 && ADT_GETPROP(adt, node, "lp-sip0", &lp_sip0) >= 0 &&
+        (lp_sip0 & CSR_UNAUTHENTICATED_ROOT))
+        return true;
+
+    return false;
+#endif
+}
+
 extern void get_device_info(void);
 void _start_c(void *boot_args, void *base)
 {
@@ -197,7 +215,8 @@ void _start_c(void *boot_args, void *base)
     }
 
     /* Use Dockchannel as a secondary UART for now and ignore failure */
-    dockchannel_uart_init();
+    if (should_init_dockchannel_uart())
+        dockchannel_uart_init();
 
     uart_puts("Initializing");
     get_device_info();
