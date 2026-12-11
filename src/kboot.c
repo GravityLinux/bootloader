@@ -1953,10 +1953,39 @@ struct dt_dart_reserve_ctx {
     unsigned int count;
 };
 
+static bool dt_device_has_reserved_mem(const char *alias, u64 phys, u64 size)
+{
+    int dev_node = fdt_path_offset(dt, alias);
+    if (dev_node < 0)
+        return false;
+
+    int len;
+    const fdt32_t *phandles = fdt_getprop(dt, dev_node, "memory-region", &len);
+    if (!phandles || len <= 0 || (len % sizeof(fdt32_t)))
+        return false;
+
+    for (size_t i = 0; i < (size_t)len / sizeof(fdt32_t); i++) {
+        int mem = fdt_node_offset_by_phandle(dt, fdt32_ld(&phandles[i]));
+        if (mem < 0)
+            continue;
+
+        int rlen;
+        const fdt64_t *reg = fdt_getprop(dt, mem, "reg", &rlen);
+        if (reg && rlen == 2 * sizeof(*reg) && fdt64_ld(&reg[0]) == phys &&
+            fdt64_ld(&reg[1]) == size)
+            return true;
+    }
+
+    return false;
+}
+
 static int dt_reserve_dart_mapping_cb(const struct dart_mapping *m, void *cookie)
 {
     struct dt_dart_reserve_ctx *ctx = cookie;
     char name[64];
+
+    if (dt_device_has_reserved_mem(ctx->alias, m->phys, m->size))
+        return 0;
 
     snprintf(name, sizeof(name), "%s-dart-%u@%lx", ctx->alias, ctx->sid, m->phys);
     int mem = dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, m->phys, m->size);
