@@ -122,6 +122,33 @@ static u64 data_checksum(void *start, u32 length)
 
 iodev_id_t uartproxy_iodev;
 
+static void uartproxy_send(iodev_id_t id, const void *buf, size_t len, bool use_queue)
+{
+    const u8 *p = buf;
+
+    if (!len) {
+        if (use_queue)
+            iodev_queue(id, buf, 0);
+        else
+            iodev_write(id, buf, 0);
+        return;
+    }
+
+    while (len > 0) {
+        ssize_t ret = use_queue ? iodev_queue(id, p, len) : iodev_write(id, p, len);
+        if (ret < 0)
+            return;
+        if (ret == 0) {
+            if (id != IODEV_DOCKCHANNEL_UART)
+                return;
+            udelay(1);
+            continue;
+        }
+        p += ret;
+        len -= ret;
+    }
+}
+
 int uartproxy_run(struct uartproxy_msg_start *start)
 {
     int ret;
@@ -144,7 +171,7 @@ int uartproxy_run(struct uartproxy_msg_start *start)
         iodev = uartproxy_iodev;
         reply.start = *start;
         reply.checksum = checksum(&reply, REPLY_SIZE - 4);
-        iodev_write(iodev, &reply, REPLY_SIZE);
+        uartproxy_send(iodev, &reply, REPLY_SIZE, false);
     }
 
     while (running) {
@@ -190,7 +217,7 @@ int uartproxy_run(struct uartproxy_msg_start *start)
             reply.type = request.type;
             reply.status = ST_CSUMERR;
             reply.checksum = checksum(&reply, REPLY_SIZE - 4);
-            iodev_write(iodev, &reply, REPLY_SIZE);
+            uartproxy_send(iodev, &reply, REPLY_SIZE, false);
             continue;
         }
 
@@ -272,17 +299,17 @@ int uartproxy_run(struct uartproxy_msg_start *start)
         sysop("isb");
         reply.checksum = checksum(&reply, REPLY_SIZE - 4);
         iodev_lock(uartproxy_iodev);
-        iodev_queue(iodev, &reply, REPLY_SIZE);
+        uartproxy_send(iodev, &reply, REPLY_SIZE, true);
 
         if ((request.type == REQ_MEMREAD) && (reply.status == ST_OK)) {
-            iodev_queue(iodev, (void *)request.mrequest.addr, request.mrequest.size);
+            uartproxy_send(iodev, (void *)request.mrequest.addr, request.mrequest.size, true);
 
             if (disable_data_csums) {
                 // Since there is no checksum, put a sentinel after the data so the receiver
                 // can check that no packets were lost.
                 u32 sentinel = DATA_END_SENTINEL;
 
-                iodev_queue(iodev, &sentinel, sizeof(sentinel));
+                uartproxy_send(iodev, &sentinel, sizeof(sentinel), true);
             }
         }
 
@@ -311,8 +338,8 @@ void uartproxy_send_event(u16 event_type, void *data, u16 length)
         csum = checksum_finish(checksum_add(data, length, csum));
     }
     iodev_lock(uartproxy_iodev);
-    iodev_queue(uartproxy_iodev, &hdr, sizeof(UartEventHdr));
-    iodev_queue(uartproxy_iodev, data, length);
-    iodev_write(uartproxy_iodev, &csum, sizeof(csum));
+    uartproxy_send(uartproxy_iodev, &hdr, sizeof(UartEventHdr), true);
+    uartproxy_send(uartproxy_iodev, data, length, true);
+    uartproxy_send(uartproxy_iodev, &csum, sizeof(csum), false);
     iodev_unlock(uartproxy_iodev);
 }
