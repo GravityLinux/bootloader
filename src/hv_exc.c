@@ -681,6 +681,13 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 return false;
             regs[rt] = mrs(SYS_IMP_APL_S3_1_C15_C13_3);
             return true;
+        case SYSREG_ISS(SYS_IMP_APL_UPMCR0):
+            // Linux AIC FIQ handler reads UPMCR0_EL1 on every FIQ; handle
+            // locklessly in EL2 instead of stopping all CPUs via USB proxy.
+            if (!is_read)
+                return false;
+            regs[rt] = 0;
+            return true;
         /* Architectural timer, for ECV */
         SYSREG_MAP(SYS_CNTV_CTL_EL0, SYS_CNTV_CTL_EL02)
         SYSREG_MAP(SYS_CNTV_CVAL_EL0, SYS_CNTV_CVAL_EL02)
