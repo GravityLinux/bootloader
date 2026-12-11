@@ -74,6 +74,7 @@ static u32 pstate_reg_to_pstate(u64 val)
         case T8140:
         case T6040:
         case T6041:
+        case T8142:
             return FIELD_GET(CLUSTER_PSTATE_DESIRED1, val);
         default:
             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
@@ -119,6 +120,7 @@ static int set_pstate(const struct cluster_t *cluster, uint32_t pstate)
             case T8140:
             case T6040:
             case T6041:
+            case T8142:
                 val &= ~CLUSTER_PSTATE_DESIRED1;
                 val |= CLUSTER_PSTATE_SET | FIELD_PREP(CLUSTER_PSTATE_DESIRED1, pstate);
                 break;
@@ -223,6 +225,7 @@ int cpufreq_init_cluster(const struct cluster_t *cluster, const struct feat_t *f
         case T8140:
         case T6040:
         case T6041:
+        case T8142:
             /* Write to 0x440f8 serrors in raw boot mode */
             break;
         default:
@@ -399,6 +402,13 @@ static const struct cluster_t t6040_clusters[] = {
     {},
 };
 
+/* No legacy cpu-apsc feature is present in the T8142 ADT, so skip APSC P-state reset. */
+static const struct cluster_t t8142_clusters[] = {
+    {"ECPU0", 0x210e00000, false, 0, 5},
+    {"PCPU0", 0x211e00000, true, 0, 6},
+    {},
+};
+
 const struct cluster_t *cpufreq_get_clusters(void)
 {
     switch (chip_id) {
@@ -445,13 +455,15 @@ const struct cluster_t *cpufreq_get_clusters(void)
         case T6040:
         case T6041:
             return t6040_clusters;
+        case T8142:
+            return t8142_clusters;
         default:
             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
             return NULL;
     }
 }
 
-static const struct feat_t s5l8960x_features[] = {
+static const struct feat_t no_features[] = {
     {},
 };
 
@@ -539,7 +551,8 @@ const struct feat_t *cpufreq_get_features(void)
         case S5L8960X:
         case T7000:
         case T7001:
-            return s5l8960x_features;
+        case T8142:
+            return no_features;
         case S8000:
         case S8001:
         case S8003:
