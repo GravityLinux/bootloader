@@ -105,19 +105,6 @@ ssize_t iodev_write(iodev_id_t id, const void *buf, size_t length)
     return ret;
 }
 
-ssize_t iodev_write_nonblock(iodev_id_t id, const void *buf, size_t length)
-{
-    if (!iodevs[id] || !iodevs[id]->ops->write_nonblock)
-        return iodev_write(id, buf, length);
-
-    if (mmu_active())
-        spin_lock(&iodevs[id]->lock);
-    ssize_t ret = iodevs[id]->ops->write_nonblock(iodevs[id]->opaque, buf, length);
-    if (mmu_active())
-        spin_unlock(&iodevs[id]->lock);
-    return ret;
-}
-
 ssize_t iodev_queue(iodev_id_t id, const void *buf, size_t length)
 {
     if (!iodevs[id] || !iodevs[id]->ops->queue)
@@ -171,16 +158,12 @@ static void _iodev_console_write_helper(iodev_id_t iod, char prefix, const void 
         return;
     if (!(iodevs[iod]->usage & USAGE_CONSOLE))
         return;
-
-    ssize_t (*write_fn)(void *, const void *, size_t) =
-        iodevs[iod]->ops->write_nonblock ?: iodevs[iod]->ops->write;
-
-    if (!write_fn)
+    if (!iodevs[iod]->ops->write)
         return;
 
-    if (write_fn(iodevs[iod]->opaque, &prefix, 1) <= 0)
+    if (iodevs[iod]->ops->write(iodevs[iod]->opaque, &prefix, 1) <= 0)
         return;
-    write_fn(iodevs[iod]->opaque, buf, length);
+    iodevs[iod]->ops->write(iodevs[iod]->opaque, buf, length);
 }
 
 void iodev_console_write(const void *buf, size_t length)
@@ -230,7 +213,7 @@ void iodev_console_write(const void *buf, size_t length)
             size_t block = min(con_wp - con_rp[id], CONSOLE_BUFFER_SIZE - buf_rp);
 
             dprintf("  write buf %d\n", block);
-            ssize_t ret = iodev_write_nonblock(id, &con_buf[buf_rp], block);
+            ssize_t ret = iodev_write(id, &con_buf[buf_rp], block);
 
             if (ret <= 0)
                 goto next_dev;
@@ -243,7 +226,7 @@ void iodev_console_write(const void *buf, size_t length)
 
         // Write the current buffer
         while (wrote < length) {
-            ssize_t ret = iodev_write_nonblock(id, p, length - wrote);
+            ssize_t ret = iodev_write(id, p, length - wrote);
 
             if (ret <= 0)
                 goto next_dev;
