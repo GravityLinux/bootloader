@@ -1075,9 +1075,31 @@ static int dt_set_nvram(void)
     return 0;
 }
 
+static int dt_set_centauri(void)
+{
+    const char *path = fdt_get_alias(dt, "wifi-control");
+    if (!path)
+        return 0;
+
+    int node = fdt_path_offset(dt, path);
+    if (node < 0)
+        return 0;
+
+    if (board_id > UINT16_MAX || chip_id > UINT16_MAX)
+        bail("ADT: invalid host identity for Centauri\n");
+
+    return fdt_setprop_u32(dt, node, "apple,host-platform-id", (board_id << 16) | chip_id);
+}
+
 static int dt_set_wifi(void)
 {
+    bool is_centauri = false;
     int anode = adt_path_offset(adt, "/arm-io/wlan");
+
+    if (anode < 0) {
+        anode = adt_path_offset(adt, "/arm-io/centauri");
+        is_centauri = (anode >= 0);
+    }
 
     if (anode < 0) {
         /*
@@ -1093,16 +1115,18 @@ static int dt_set_wifi(void)
         bail("ADT: Failed to get wifi-antenna-sku-info\n");
 
     const char *path = fdt_get_alias(dt, "wifi0");
-    if (path == NULL)
-        return 0;
+    int node = path ? fdt_path_offset(dt, path) : -1;
+    if (node >= 0) {
+        char antenna[9] = {0};
+        memcpy(antenna, &info[8], 8);
+        fdt_setprop_string(dt, node, "apple,antenna-sku", antenna);
+    }
 
-    int node = fdt_path_offset(dt, path);
+    if (is_centauri)
+        return dt_set_centauri();
+
     if (node < 0)
         return 0;
-
-    char antenna[8];
-    memcpy(antenna, &info[8], sizeof(antenna));
-    fdt_setprop_string(dt, node, "apple,antenna-sku", antenna);
 
     u32 len;
     const u8 *cal_blob = adt_getprop(adt, anode, "wifi-calibration-msf", &len);
