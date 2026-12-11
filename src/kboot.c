@@ -2007,11 +2007,7 @@ static int dt_reserve_dart_mapping_cb(const struct dart_mapping *m, void *cookie
 
 static int dt_reserve_dart_mappings(const char *alias)
 {
-    const char *fdt_path = fdt_get_alias(dt, alias);
-    if (!fdt_path)
-        return 0;
-
-    int fdt_node = fdt_path_offset(dt, fdt_path);
+    int fdt_node = fdt_path_offset(dt, alias);
     if (fdt_node < 0)
         return 0;
 
@@ -2025,8 +2021,8 @@ static int dt_reserve_dart_mappings(const char *alias)
         if (!ret)
             ret = fdt_setprop_u32(dt, fdt_node, "phandle", dev_phandle);
         if (ret)
-            bail("FDT: couldn't set '%s.phandle' property: %d\n", fdt_path, ret);
-        fdt_node = fdt_path_offset(dt, fdt_path);
+            bail("FDT: couldn't set '%s.phandle' property: %d\n", alias, ret);
+        fdt_node = fdt_path_offset(dt, alias);
         if (fdt_node < 0)
             return -1;
     }
