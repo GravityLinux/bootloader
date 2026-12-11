@@ -2465,6 +2465,7 @@ static int dt_set_display(void)
      */
     if (!fdt_node_check_compatible(dt, 0, "apple,t8112") ||
         !fdt_node_check_compatible(dt, 0, "apple,t8132") ||
+        !fdt_node_check_compatible(dt, 0, "apple,t8142") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6040") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6041") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6020") ||
