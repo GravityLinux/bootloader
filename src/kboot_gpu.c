@@ -541,18 +541,62 @@ static int nth_subnode(const void *dt, int parent, u32 index)
     return -FDT_ERR_NOTFOUND;
 }
 
+/*
+ * Starting with macOS 27.x, GPU firmware splits a trailing __DATA_SHARED_RO
+ * segment (used for the RTKit crashlog) off __DATA, while /arm-io/sgx's
+ * gfx*-data-size still only covers __DATA. Extend the reserved region across
+ * any contiguous trailing segments listed in the ASC's segment-ranges.
+ */
+static void extend_gfx_data_region(const char *dt_name, const char *asc_path, const char *nub_path,
+                                   u64 base, u64 *size)
+{
+    const char *paths[2] = {asc_path, nub_path};
+
+    for (size_t k = 0; k < ARRAY_SIZE(paths) && paths[k]; k++) {
+        int asc = adt_path_offset(adt, paths[k]);
+        if (asc < 0)
+            continue;
+
+        u32 slen = 0;
+        const struct adt_segment_ranges *segs = adt_getprop(adt, asc, "segment-ranges", &slen);
+        if (!segs || slen < sizeof(*segs) || (slen % sizeof(*segs)))
+            continue;
+
+        u32 nsegs = slen / sizeof(*segs);
+        bool extended = true;
+        while (extended) {
+            extended = false;
+            u64 end = base + *size;
+            for (u32 s = 0; s < nsegs; s++) {
+                u64 sz = ALIGN_UP(segs[s].size, SZ_16K);
+                if (segs[s].size && segs[s].phys >= base && segs[s].phys <= end &&
+                    segs[s].phys + sz > end) {
+                    u64 new_size = (segs[s].phys + sz) - base;
+                    printf("FDT: GPU: extending %s %#lx -> %#lx from %s seg %u\n", dt_name, *size,
+                           new_size, paths[k], s);
+                    *size = new_size;
+                    extended = true;
+                }
+            }
+        }
+        break;
+    }
+}
+
 static int populate_gpu_memory(void *dt, int gpu, int sgx)
 {
     static const struct {
         const char *adt_name;
         const char *dt_name;
+        const char *asc_path;
+        const char *nub_path;
     } region_specs[] = {
-        {"gpu-region", "ttbs"},
-        {"gfx-shared-region", "pagetables"},
-        {"gfx-shared-l2-region", "l2"},
-        {"gfx-handoff", "handoff"},
-        {"gfx-data", "firmware"},
-        {"gfx1-data", "firmware-secondary"},
+        {"gpu-region", "ttbs", NULL, NULL},
+        {"gfx-shared-region", "pagetables", NULL, NULL},
+        {"gfx-shared-l2-region", "l2", NULL, NULL},
+        {"gfx-handoff", "handoff", NULL, NULL},
+        {"gfx-data", "firmware", "/arm-io/gfx-asc", "/arm-io/gfx-asc/iop-gfx-nub"},
+        {"gfx1-data", "firmware-secondary", "/arm-io/gfx1-asc", "/arm-io/gfx1-asc/iop-gfx1-nub"},
     };
 
     size_t region_count = 5;
@@ -585,6 +629,10 @@ static int populate_gpu_memory(void *dt, int gpu, int sgx)
         snprintf(prop, sizeof(prop), "%s-size", region_specs[i].adt_name);
         if (ADT_GETPROP(adt, sgx, prop, &sizes[i]) < 0)
             bail("ADT: GPU: missing %s\n", prop);
+
+        if (region_specs[i].asc_path)
+            extend_gfx_data_region(region_specs[i].dt_name, region_specs[i].asc_path,
+                                   region_specs[i].nub_path, bases[i], &sizes[i]);
 
         u64 base = bases[i], size = sizes[i];
         if (!base || !size || ((base | size) & 0x3fff) || base >= (1ULL << 42) ||
