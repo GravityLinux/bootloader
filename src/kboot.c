@@ -2417,6 +2417,13 @@ static int dt_set_display(void)
                                            ARRAY_SIZE(disp_reserved_regions_t602x));
         if (ret)
             return ret;
+    } else if (!fdt_node_check_compatible(dt, 0, "apple,t8142")) {
+        ret = dt_set_dcp_firmware("dcp");
+        if (ret)
+            return ret;
+        int disp_node = fdt_path_offset(dt, "disp0");
+        if (disp_node >= 0 && fdt_setprop_string(dt, disp_node, "status", "okay"))
+            return -1;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6022")) {
         /* noop */
     } else {
@@ -2442,9 +2449,21 @@ static int dt_set_display(void)
     const display_config_t *disp_cfg = display_get_config();
 
     if (disp_cfg)
-        return dt_vram_reserved_region(disp_cfg->dcp_alias, "disp0");
+        ret = dt_vram_reserved_region(disp_cfg->dcp_alias, "disp0");
     else
-        return dt_vram_reserved_region("dcp", "disp0");
+        ret = dt_vram_reserved_region("dcp", "disp0");
+    if (ret)
+        return ret;
+
+    /*
+     * T8142 needs additional DCP mappings discovered by walking its DART
+     * tables (after /vram is reserved above so it is skipped automatically).
+     * Add other SoCs that rely on DART walking here.
+     */
+    if (!fdt_node_check_compatible(dt, 0, "apple,t8142"))
+        return dt_reserve_dart_mappings("dcp");
+
+    return 0;
 }
 
 static const char *excluded_pmp_props[] = {
