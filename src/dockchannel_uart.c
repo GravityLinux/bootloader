@@ -14,18 +14,29 @@
 #define DATA_RX_COUNT 0x402c
 
 static u64 uart_base = 0;
+static u32 tx_free_mask = ~0U;
+
+static inline u32 dockchannel_uart_tx_free(void)
+{
+    return read32(uart_base + DATA_TX_FREE) & tx_free_mask;
+}
 
 int dockchannel_uart_init(void)
 {
     int path[8];
+    int node = adt_path_offset_trace(adt, "/arm-io/dockchannel-uart", path);
 
-    if (adt_path_offset_trace(adt, "/arm-io/dockchannel-uart", path) < 0)
+    if (node < 0)
         return -1;
 
     if (adt_get_reg(adt, path, "reg", 0, &uart_base, NULL)) {
         printf("!!! Failed to get dockchannel UART reg property!\n");
         return -1;
     }
+
+    u32 mask = 0;
+    if (adt_getprop_exact(adt, node, "dock-wstat-mask", &mask, sizeof(mask)) && mask)
+        tx_free_mask = mask;
 
     printf("Initialized dockchannel UART at 0x%lx\n", uart_base);
 
@@ -37,8 +48,8 @@ void dockchannel_uart_putbyte(u8 c)
     if (!uart_base)
         return;
 
-    while (read32(uart_base + DATA_TX_FREE) == 0)
-        ;
+    while (dockchannel_uart_tx_free() == 0)
+        udelay(1);
 
     write32(uart_base + DATA_TX8, c);
 }
@@ -49,7 +60,7 @@ u8 dockchannel_uart_getbyte(void)
         return 0;
 
     while (read32(uart_base + DATA_RX_COUNT) == 0)
-        ;
+        udelay(1);
 
     return read32(uart_base + DATA_RX8) >> 8;
 }
@@ -79,8 +90,23 @@ void dockchannel_uart_write(const void *buf, size_t count)
 {
     const u8 *p = buf;
 
-    while (count--)
-        dockchannel_uart_putbyte(*p++);
+    if (!uart_base)
+        return;
+
+    while (count > 0) {
+        size_t avail = dockchannel_uart_tx_free();
+        if (!avail) {
+            udelay(1);
+            continue;
+        }
+
+        size_t chunk = min(count, avail);
+        for (size_t i = 0; i < chunk; i++)
+            write32(uart_base + DATA_TX8, p[i]);
+
+        p += chunk;
+        count -= chunk;
+    }
 }
 
 size_t dockchannel_uart_read(void *buf, size_t count)
@@ -118,7 +144,7 @@ static bool dockchannel_uart_iodev_can_write(void *opaque)
     if (!uart_base)
         return false;
 
-    return read32(uart_base + DATA_TX_FREE) > 0;
+    return dockchannel_uart_tx_free() > 0;
 }
 
 static ssize_t dockchannel_uart_iodev_can_read(void *opaque)
@@ -148,15 +174,16 @@ static ssize_t dockchannel_uart_iodev_write_nonblock(void *opaque, const void *b
 {
     UNUSED(opaque);
     const u8 *p = buf;
-    size_t wrote = 0;
 
-    if (!uart_base)
+    if (!uart_base || !len)
         return 0;
 
-    while (wrote < len && read32(uart_base + DATA_TX_FREE) > 0)
-        write32(uart_base + DATA_TX8, p[wrote++]);
+    size_t count = min(len, (size_t)dockchannel_uart_tx_free());
 
-    return wrote;
+    for (size_t i = 0; i < count; i++)
+        write32(uart_base + DATA_TX8, p[i]);
+
+    return count;
 }
 
 static struct iodev_ops iodev_dockchannel_uart_ops = {
