@@ -1075,9 +1075,31 @@ static int dt_set_nvram(void)
     return 0;
 }
 
+static int dt_set_centauri(void)
+{
+    const char *path = fdt_get_alias(dt, "wifi-control");
+    if (!path)
+        return 0;
+
+    int node = fdt_path_offset(dt, path);
+    if (node < 0)
+        return 0;
+
+    if (board_id > UINT16_MAX || chip_id > UINT16_MAX)
+        bail("ADT: invalid host identity for Centauri\n");
+
+    return fdt_setprop_u32(dt, node, "apple,host-platform-id", (board_id << 16) | chip_id);
+}
+
 static int dt_set_wifi(void)
 {
+    bool is_centauri = false;
     int anode = adt_path_offset(adt, "/arm-io/wlan");
+
+    if (anode < 0) {
+        anode = adt_path_offset(adt, "/arm-io/centauri");
+        is_centauri = (anode >= 0);
+    }
 
     if (anode < 0) {
         /*
@@ -1093,16 +1115,18 @@ static int dt_set_wifi(void)
         bail("ADT: Failed to get wifi-antenna-sku-info\n");
 
     const char *path = fdt_get_alias(dt, "wifi0");
-    if (path == NULL)
-        return 0;
+    int node = path ? fdt_path_offset(dt, path) : -1;
+    if (node >= 0) {
+        char antenna[9] = {0};
+        memcpy(antenna, &info[8], 8);
+        fdt_setprop_string(dt, node, "apple,antenna-sku", antenna);
+    }
 
-    int node = fdt_path_offset(dt, path);
+    if (is_centauri)
+        return dt_set_centauri();
+
     if (node < 0)
         return 0;
-
-    char antenna[8];
-    memcpy(antenna, &info[8], sizeof(antenna));
-    fdt_setprop_string(dt, node, "apple,antenna-sku", antenna);
 
     u32 len;
     const u8 *cal_blob = adt_getprop(adt, anode, "wifi-calibration-msf", &len);
@@ -1557,6 +1581,34 @@ static int dt_device_set_reserved_mem_from_dart(int node, dart_dev_t *dart, cons
     return dt_device_set_reserved_mem(node, name, phandle, iova, size);
 }
 
+/*
+ * Find an existing /reserved-memory subnode with identical address, size,
+ * compatible, and no-map attributes so shared firmware regions (e.g. dcp and
+ * dcpext sharing __TEXT) do not emit duplicate overlapping entries.
+ */
+static int dt_find_reserved_mem(int resv_node, const char *compat, bool nomap, u64 paddr,
+                                size_t size)
+{
+    int sub;
+    fdt_for_each_subnode(sub, dt, resv_node) {
+        int rlen = 0;
+        const fdt64_t *rprop = fdt_getprop(dt, sub, "reg", &rlen);
+        if (!rprop || rlen != 2 * sizeof(*rprop))
+            continue;
+        if (fdt64_ld(&rprop[0]) != paddr || fdt64_ld(&rprop[1]) != size)
+            continue;
+        bool sub_nomap = fdt_getprop(dt, sub, "no-map", NULL) != NULL;
+        if (sub_nomap != nomap)
+            continue;
+        const char *sub_compat = fdt_getprop(dt, sub, "compatible", NULL);
+        if (!sub_compat || strcmp(sub_compat, compat) != 0)
+            continue;
+        return sub;
+    }
+
+    return -FDT_ERR_NOTFOUND;
+}
+
 static int dt_get_or_add_reserved_mem(const char *node_name, const char *compat, bool nomap,
                                       u64 paddr, size_t size)
 {
@@ -1566,6 +1618,8 @@ static int dt_get_or_add_reserved_mem(const char *node_name, const char *compat,
         bail("FDT: '/reserved-memory' not found\n");
 
     int node = fdt_subnode_offset(dt, resv_node, node_name);
+    if (node < 0)
+        node = dt_find_reserved_mem(resv_node, compat, nomap, paddr, size);
     if (node < 0) {
         node = fdt_add_subnode(dt, resv_node, node_name);
         if (node < 0)
@@ -1929,10 +1983,39 @@ struct dt_dart_reserve_ctx {
     unsigned int count;
 };
 
+static bool dt_device_has_reserved_mem(const char *alias, u64 phys, u64 size)
+{
+    int dev_node = fdt_path_offset(dt, alias);
+    if (dev_node < 0)
+        return false;
+
+    int len;
+    const fdt32_t *phandles = fdt_getprop(dt, dev_node, "memory-region", &len);
+    if (!phandles || len <= 0 || (len % sizeof(fdt32_t)))
+        return false;
+
+    for (size_t i = 0; i < (size_t)len / sizeof(fdt32_t); i++) {
+        int mem = fdt_node_offset_by_phandle(dt, fdt32_ld(&phandles[i]));
+        if (mem < 0)
+            continue;
+
+        int rlen;
+        const fdt64_t *reg = fdt_getprop(dt, mem, "reg", &rlen);
+        if (reg && rlen == 2 * sizeof(*reg) && fdt64_ld(&reg[0]) == phys &&
+            fdt64_ld(&reg[1]) == size)
+            return true;
+    }
+
+    return false;
+}
+
 static int dt_reserve_dart_mapping_cb(const struct dart_mapping *m, void *cookie)
 {
     struct dt_dart_reserve_ctx *ctx = cookie;
     char name[64];
+
+    if (dt_device_has_reserved_mem(ctx->alias, m->phys, m->size))
+        return 0;
 
     snprintf(name, sizeof(name), "%s-dart-%u@%lx", ctx->alias, ctx->sid, m->phys);
     int mem = dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, m->phys, m->size);
@@ -1954,11 +2037,7 @@ static int dt_reserve_dart_mapping_cb(const struct dart_mapping *m, void *cookie
 
 static int dt_reserve_dart_mappings(const char *alias)
 {
-    const char *fdt_path = fdt_get_alias(dt, alias);
-    if (!fdt_path)
-        return 0;
-
-    int fdt_node = fdt_path_offset(dt, fdt_path);
+    int fdt_node = fdt_path_offset(dt, alias);
     if (fdt_node < 0)
         return 0;
 
@@ -1972,8 +2051,8 @@ static int dt_reserve_dart_mappings(const char *alias)
         if (!ret)
             ret = fdt_setprop_u32(dt, fdt_node, "phandle", dev_phandle);
         if (ret)
-            bail("FDT: couldn't set '%s.phandle' property: %d\n", fdt_path, ret);
-        fdt_node = fdt_path_offset(dt, fdt_path);
+            bail("FDT: couldn't set '%s.phandle' property: %d\n", alias, ret);
+        fdt_node = fdt_path_offset(dt, alias);
         if (fdt_node < 0)
             return -1;
     }
@@ -2364,6 +2443,13 @@ static int dt_set_display(void)
                                            ARRAY_SIZE(disp_reserved_regions_t602x));
         if (ret)
             return ret;
+    } else if (!fdt_node_check_compatible(dt, 0, "apple,t8142")) {
+        ret = dt_set_dcp_firmware("dcp");
+        if (ret)
+            return ret;
+        int disp_node = fdt_path_offset(dt, "disp0");
+        if (disp_node >= 0 && fdt_setprop_string(dt, disp_node, "status", "okay"))
+            return -1;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6022")) {
         /* noop */
     } else {
@@ -2379,6 +2465,7 @@ static int dt_set_display(void)
      */
     if (!fdt_node_check_compatible(dt, 0, "apple,t8112") ||
         !fdt_node_check_compatible(dt, 0, "apple,t8132") ||
+        !fdt_node_check_compatible(dt, 0, "apple,t8142") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6040") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6041") ||
         !fdt_node_check_compatible(dt, 0, "apple,t6020") ||
@@ -2389,9 +2476,21 @@ static int dt_set_display(void)
     const display_config_t *disp_cfg = display_get_config();
 
     if (disp_cfg)
-        return dt_vram_reserved_region(disp_cfg->dcp_alias, "disp0");
+        ret = dt_vram_reserved_region(disp_cfg->dcp_alias, "disp0");
     else
-        return dt_vram_reserved_region("dcp", "disp0");
+        ret = dt_vram_reserved_region("dcp", "disp0");
+    if (ret)
+        return ret;
+
+    /*
+     * T8142 needs additional DCP mappings discovered by walking its DART
+     * tables (after /vram is reserved above so it is skipped automatically).
+     * Add other SoCs that rely on DART walking here.
+     */
+    if (!fdt_node_check_compatible(dt, 0, "apple,t8142"))
+        return dt_reserve_dart_mappings("dcp");
+
+    return 0;
 }
 
 static const char *excluded_pmp_props[] = {
@@ -2618,6 +2717,9 @@ static int dt_set_isp_fwdata(void)
     const struct fw_version_info *compat;
 
     switch (os_firmware.version) {
+        case V27_3B1:
+            compat = &fw_versions[V27_2];
+            break;
         case V13_6_1:
             compat = &fw_versions[V13_5];
             break;
@@ -3111,7 +3213,7 @@ int kboot_prepare_dt(void *fdt)
     dt_bufsize = fdt_totalsize(fdt);
     assert(dt_bufsize);
 
-    dt_bufsize += 6 * SZ_16K; // Add 96K of buffer for modifications
+    dt_bufsize += 16 * SZ_16K; // Add 256K of buffer for modifications
     dt = memalign(DT_ALIGN, dt_bufsize);
 
     if (fdt_open_into(fdt, dt, dt_bufsize) < 0)
