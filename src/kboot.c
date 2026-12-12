@@ -2552,8 +2552,7 @@ static int dt_set_pmp(void)
 
 static int dt_set_sep(void)
 {
-    const char *path = fdt_get_alias(dt, "sep");
-    if (path == NULL) {
+    if (fdt_get_alias(dt, "sep") == NULL) {
         printf("FDT: sep alias not found in devtree\n");
         return 0;
     }
@@ -2564,23 +2563,23 @@ static int dt_set_sep(void)
 
     u64 phys_map[2];
     size_t ret = ADT_GETPROP_ARRAY(adt, anode_mmap, "SEPFW", phys_map);
-    if (ret != sizeof(phys_map))
-        bail("ADT: could not get sepfw memory\n");
+    if (ret == sizeof(phys_map)) {
+        const char *node_name = "sep-firmware";
+        int mem_node =
+            dt_get_or_add_reserved_mem(node_name, "apple,asc-mem", false, phys_map[0], phys_map[1]);
+        if (mem_node < 0)
+            bail("FDT: failed to reserve sepfw");
 
-    const char *node_name = "sep-firmware";
-    int mem_node =
-        dt_get_or_add_reserved_mem(node_name, "apple,asc-mem", false, phys_map[0], phys_map[1]);
-    if (mem_node < 0)
-        bail("FDT: failed to reserve sepfw");
+        uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
+        if (dt_device_add_mem_region("sep", mem_phandle, "sepfw") < 0)
+            bail("FDT: failed to add sepfw region");
+    } else {
+        printf("FDT: SEPFW not in ADT memory-map (pre-booted SEP)\n");
+    }
 
-    uint32_t mem_phandle = fdt_get_phandle(dt, mem_node);
-    ret = dt_device_add_mem_region(path, mem_phandle, "sepfw");
-    if (ret < 0)
-        bail("FDT: failed to add sepfw region");
-
-    int node = fdt_path_offset(dt, path);
+    int node = fdt_path_offset(dt, "sep");
     if (node < 0)
-        bail("FDT: sep not not found in devtree\n");
+        bail("FDT: sep node not found in devtree\n");
 
     int anode_manifest = adt_path_offset(adt, "/chosen/boot-object-manifests");
     if (anode_manifest < 0)
@@ -2589,12 +2588,29 @@ static int dt_set_sep(void)
     ret = ADT_GETPROP_ARRAY(adt, anode_manifest, "lpol", phys_map);
     if (ret != sizeof(phys_map))
         bail("ADT: could not get local policy\n");
-    fdt_setprop(dt, node, "local-policy-manifest", (void *)phys_map[0], phys_map[1]);
+    if (fdt_setprop(dt, node, "local-policy-manifest", (void *)phys_map[0], phys_map[1]))
+        bail("FDT: failed to set local-policy-manifest\n");
+
+    node = fdt_path_offset(dt, "sep");
+    if (node < 0)
+        bail("FDT: sep node disappeared after lpol\n");
 
     ret = ADT_GETPROP_ARRAY(adt, anode_manifest, "ibot", phys_map);
     if (ret != sizeof(phys_map))
         bail("ADT: could not get iboot manifest\n");
-    fdt_setprop(dt, node, "iboot-manifest", (void *)phys_map[0], phys_map[1]);
+    if (fdt_setprop(dt, node, "iboot-manifest", (void *)phys_map[0], phys_map[1]))
+        bail("FDT: failed to set iboot-manifest\n");
+
+    int anode_chosen = adt_path_offset(adt, "/chosen");
+    if (anode_chosen >= 0) {
+        u32 uuid_len;
+        const char *preboot_uuid = adt_getprop(adt, anode_chosen, "apfs-preboot-uuid", &uuid_len);
+        if (preboot_uuid && uuid_len > 0) {
+            int fdt_chosen = fdt_path_offset(dt, "/chosen");
+            if (fdt_chosen >= 0)
+                fdt_setprop(dt, fdt_chosen, "apple,apfs-preboot-uuid", preboot_uuid, uuid_len);
+        }
+    }
 
     return 0;
 }
