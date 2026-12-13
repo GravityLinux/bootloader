@@ -1209,7 +1209,7 @@ static const struct adt_tunable_info usb4_rc_tunables[] = {
     {"lbw_fabric_tunables", "apple,tunable-rc", 0x8000, 0x4000, true},
 };
 
-__always_unused static const struct adt_tunable_info usb4_pcie_adapter_tunables[] = {
+static const struct adt_tunable_info usb4_pcie_adapter_tunables[] = {
     {"pcie_adapter_regs_tunables", "apple,tunable-pcie-adapter", 0x0, 0x4000, true},
 };
 
@@ -1334,6 +1334,10 @@ const char *nhi_compatibles[] = {
     "apple,t8103-usb4-nhi",
 };
 
+static const char *pcie_compatibles[] = {
+    "apple,t8132-pcie-tunnel",
+};
+
 struct acio_match_data {
     u64 router_uuid;
     bool v2;
@@ -1360,6 +1364,12 @@ static int dt_copy_acio_tunables(void *dt, int adt_node, int fdt_node, int index
 
     fdt_for_each_subnode(node, dt, fdt_node)
     {
+        if (dt_node_is_compatible(dt, node, pcie_compatibles, ARRAY_SIZE(pcie_compatibles))) {
+            __dt_copy_acio_tunables(adt_node, node, usb4_pcie_adapter_tunables,
+                                    ARRAY_SIZE(usb4_pcie_adapter_tunables));
+            continue;
+        }
+
         if (!dt_node_is_compatible(dt, node, nhi_compatibles, ARRAY_SIZE(nhi_compatibles)))
             continue;
 
