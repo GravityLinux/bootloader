@@ -62,6 +62,7 @@ struct hv_secondary_info_t {
 };
 
 static struct hv_secondary_info_t hv_secondary_info;
+static u64 hv_secondary_regs[MAX_CPUS][4];
 
 static void hv_capture_guest_el12_state(struct hv_secondary_info_t *info)
 {
@@ -355,9 +356,12 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
     smp_call4(cpu, hv_init_secondary, (u64)&hv_secondary_info, 0, 0, 0);
     smp_wait(cpu);
 
+    memcpy(hv_secondary_regs[cpu], regs, sizeof(hv_secondary_regs[cpu]));
+    sysop("dsb ishst");
+
     hv_started_cpus[cpu] = true;
     __atomic_or_fetch(&hv_cpus_in_guest, BIT(cpu), __ATOMIC_ACQUIRE);
-    smp_call4(cpu, hv_enter_secondary, (u64)entry, (u64)regs, 0, 0);
+    smp_call4(cpu, hv_enter_secondary, (u64)entry, (u64)hv_secondary_regs[cpu], 0, 0);
 }
 
 void hv_exit_cpu(int cpu)
