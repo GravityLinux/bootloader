@@ -166,10 +166,8 @@ bool sptm_retype_frame(struct exc_info *ctx)
         return false;
 
     u8 old_type = entry[2];
-    bool entering_iommu = old_type != SPTM_FRAME_XNU_IOMMU &&
-                          new_type == SPTM_FRAME_XNU_IOMMU;
-    bool leaving_iommu = old_type == SPTM_FRAME_XNU_IOMMU &&
-                         new_type != SPTM_FRAME_XNU_IOMMU;
+    bool entering_iommu = old_type != sptm.ft.xnu_iommu && new_type == sptm.ft.xnu_iommu;
+    bool leaving_iommu = old_type == sptm.ft.xnu_iommu && new_type != sptm.ft.xnu_iommu;
     bool iommu_transition = entering_iommu || leaving_iommu;
     u64 physmap_slot = 0;
     u64 physmap_replacement = 0;
@@ -196,7 +194,7 @@ bool sptm_retype_frame(struct exc_info *ctx)
         write16((u64)entry + 8, 0);
     entry[2] = new_type;
 
-    if (new_type == SPTM_FRAME_XNU_IOMMU) {
+    if (new_type == sptm.ft.xnu_iommu) {
         // Zero IOMMU tables through their NC alias.
         memset((void *)sptm_iommu_table_va(pa), 0, SPTM_PAGE_SIZE);
         sysop("dsb sy");
@@ -209,16 +207,13 @@ bool sptm_retype_frame(struct exc_info *ctx)
     }
 
     // Defer commpage policy changes until the shared region is configured.
-    if (new_type == SPTM_FRAME_XNU_COMMPAGE_RW &&
+    if (new_type == sptm.ft.commpage_rw &&
         sptm.commpage_rw_count < ARRAY_SIZE(sptm.commpage_rw)) {
         sptm.commpage_rw[sptm.commpage_rw_count++] = pa;
     }
 
     if (sptm_is_table_type(old_type) || sptm_is_table_type(new_type) || iommu_transition ||
-        new_type == SPTM_FRAME_XNU_IOMMU || new_type == SPTM_FRAME_XNU_IO ||
-        new_type == SPTM_FRAME_PROTECTED_IO || new_type == SPTM_FRAME_COPROCESSOR_RO_IO ||
-        new_type == SPTM_FRAME_RESTRICTED_IO || new_type == SPTM_FRAME_RESTRICTED_IO_TELEMETRY ||
-        new_type == SPTM_FRAME_SK_IO)
+        new_type == sptm.ft.xnu_iommu || sptm_is_io_type(new_type))
         sptm_publish_stage1();
     else
         sysop("dsb ishst");
@@ -245,7 +240,7 @@ bool sptm_configure_shared_region(struct exc_info *ctx)
     if (!entry)
         return false;
 
-    entry[2] = SPTM_FRAME_SHARED_ROOT;
+    entry[2] = sptm.ft.shared_root;
     write16((u64)entry + 10, 0);
     entry[12] = 0;
     sysop("dsb ishst");
