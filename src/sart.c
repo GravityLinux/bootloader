@@ -9,6 +9,8 @@
 struct sart_dev {
     uintptr_t base;
     u32 protected_entries;
+    u32 max_entries;
+    bool exclusive_bounds;
     /* This is probably a bitfield but the exact meaning of each bit is unknown. */
     u32 flags_allow;
 
@@ -16,7 +18,8 @@ struct sart_dev {
     bool (*set_entry)(sart_dev_t *sart, int index, u8 flags, void *paddr, size_t size);
 };
 
-#define APPLE_SART_MAX_ENTRIES 16
+#define APPLE_SART_MAX_ENTRIES  16
+#define APPLE_SART4_MAX_ENTRIES 24
 
 /* SARTv0 registers */
 #define APPLE_SART0_CONFIG(idx)       (0x00 + 4 * (idx))
@@ -53,6 +56,11 @@ struct sart_dev {
 #define APPLE_SART3_SIZE_MAX   GENMASK(29, 0)
 
 #define APPLE_SART3_FLAGS_ALLOW 0xff
+
+/* SARTv4 registers (24 entries: config @ 0x00, paddr @ 0x60, size @ 0xc0) */
+#define APPLE_SART4_CONFIG(idx) (0x00 + 4 * (idx))
+#define APPLE_SART4_PADDR(idx)  (0x60 + 4 * (idx))
+#define APPLE_SART4_SIZE(idx)   (0xc0 + 4 * (idx))
 
 static void sart0_get_entry(sart_dev_t *sart, int index, u8 *flags, void **paddr, size_t *size)
 {
@@ -151,6 +159,44 @@ static bool sart3_set_entry(sart_dev_t *sart, int index, u8 flags, void *paddr_,
     return true;
 }
 
+static void sart4_get_entry(sart_dev_t *sart, int index, u8 *flags, void **paddr, size_t *size)
+{
+    *flags = read32(sart->base + APPLE_SART4_CONFIG(index)) & 0xff;
+    size_t pages = read32(sart->base + APPLE_SART4_SIZE(index)) & APPLE_SART3_SIZE_MAX;
+    if (*flags && !sart->exclusive_bounds)
+        pages++;
+    *size = pages << APPLE_SART3_SIZE_SHIFT;
+    *paddr =
+        (void *)((u64)read32(sart->base + APPLE_SART4_PADDR(index)) << APPLE_SART3_PADDR_SHIFT);
+}
+
+static bool sart4_set_entry(sart_dev_t *sart, int index, u8 flags, void *paddr_, size_t size)
+{
+    u64 paddr = (u64)paddr_;
+    if (size & ((1 << APPLE_SART3_SIZE_SHIFT) - 1))
+        return false;
+    if (paddr & ((1 << APPLE_SART3_PADDR_SHIFT) - 1))
+        return false;
+
+    paddr >>= APPLE_SART3_PADDR_SHIFT;
+    size >>= APPLE_SART3_SIZE_SHIFT;
+
+    if (flags && !sart->exclusive_bounds) {
+        if (!size)
+            return false;
+        size--;
+    }
+
+    if (size > APPLE_SART3_SIZE_MAX)
+        return false;
+
+    write32(sart->base + APPLE_SART4_PADDR(index), paddr);
+    write32(sart->base + APPLE_SART4_SIZE(index), size);
+    write32(sart->base + APPLE_SART4_CONFIG(index), flags);
+
+    return true;
+}
+
 sart_dev_t *sart_init(const char *adt_path)
 {
     int sart_path[8];
@@ -182,6 +228,8 @@ sart_dev_t *sart_init(const char *adt_path)
         return NULL;
 
     sart->base = base;
+    sart->max_entries = APPLE_SART_MAX_ENTRIES;
+    sart->exclusive_bounds = adt_get_property(adt, node, "exclusive-bounds") != NULL;
 
     switch (*sart_version) {
         case 0:
@@ -199,6 +247,12 @@ sart_dev_t *sart_init(const char *adt_path)
             sart->set_entry = sart3_set_entry;
             sart->flags_allow = APPLE_SART3_FLAGS_ALLOW;
             break;
+        case 4:
+            sart->get_entry = sart4_get_entry;
+            sart->set_entry = sart4_set_entry;
+            sart->flags_allow = APPLE_SART3_FLAGS_ALLOW;
+            sart->max_entries = APPLE_SART4_MAX_ENTRIES;
+            break;
         default:
             printf("sart: SART %s has unknown version %d\n", adt_path, *sart_version);
             free(sart);
@@ -208,7 +262,7 @@ sart_dev_t *sart_init(const char *adt_path)
     printf("sart: SARTv%d %s at 0x%lx\n", *sart_version, adt_path, base);
 
     sart->protected_entries = 0;
-    for (unsigned int i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+    for (unsigned int i = 0; i < sart->max_entries; ++i) {
         void *paddr;
         u8 flags;
         size_t sz;
@@ -223,7 +277,7 @@ sart_dev_t *sart_init(const char *adt_path)
 
 void sart_free(sart_dev_t *sart)
 {
-    for (unsigned int i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+    for (unsigned int i = 0; i < sart->max_entries; ++i) {
         if (sart->protected_entries & (1 << i))
             continue;
         sart->set_entry(sart, i, 0, NULL, 0);
@@ -234,7 +288,7 @@ void sart_free(sart_dev_t *sart)
 
 bool sart_add_allowed_region(sart_dev_t *sart, void *paddr, size_t sz)
 {
-    for (unsigned int i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+    for (unsigned int i = 0; i < sart->max_entries; ++i) {
         void *e_paddr;
         u8 e_flags;
         size_t e_sz;
@@ -255,7 +309,7 @@ bool sart_add_allowed_region(sart_dev_t *sart, void *paddr, size_t sz)
 
 bool sart_remove_allowed_region(sart_dev_t *sart, void *paddr, size_t sz)
 {
-    for (unsigned int i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+    for (unsigned int i = 0; i < sart->max_entries; ++i) {
         void *e_paddr;
         u8 e_flags;
         size_t e_sz;
