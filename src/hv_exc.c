@@ -46,6 +46,7 @@ struct hv_pcpu_data {
     u64 amx_ctx_el1;
     u64 amx_ctl_el1;
     u64 amx_state_t;
+    u64 apctl_el1;
     u64 gxf_config_el1;
     u64 gxf_entry_el1;
     u64 gxf_pabentry_el1;
@@ -681,6 +682,11 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 return false;
             regs[rt] = mrs(SYS_IMP_APL_S3_1_C15_C13_3);
             return true;
+        case SYSREG_ISS(SYS_IMP_APL_UPMCR0):
+            if (!is_read)
+                return false;
+            regs[rt] = 0;
+            return true;
         /* Architectural timer, for ECV */
         SYSREG_MAP(SYS_CNTV_CTL_EL0, SYS_CNTV_CTL_EL02)
         SYSREG_MAP(SYS_CNTV_CVAL_EL0, SYS_CNTV_CVAL_EL02)
@@ -816,7 +822,22 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             return hv_handle_clpc_mem_stall_config(ctx, rt, is_read, 1);
         case SYSREG_ISS(SYS_IMP_APL_CLPC_MEM_STALL_CFG2):
             return hv_handle_clpc_mem_stall_config(ctx, rt, is_read, 2);
-        SYSREG_MAP(SYS_IMP_APL_APCTL_EL1, SYS_IMP_APL_APCTL_EL12)
+        case SYSREG_ISS(SYS_IMP_APL_APCTL_EL1):
+            if (cpu_features->apple_sysregs_unlocked) {
+                if (is_read)
+                    regs[rt] = _mrs(sr_tkn(SYS_IMP_APL_APCTL_EL12));
+                else
+                    _msr(sr_tkn(SYS_IMP_APL_APCTL_EL12), regs[rt]);
+            } else if (is_read) {
+                regs[rt] = PERCPU(apctl_el1);
+            } else {
+                PERCPU(apctl_el1) = regs[rt];
+            }
+            return true;
+        case SYSREG_ISS(sys_reg(3, 5, 15, 1, 6)):
+            if (is_read)
+                regs[rt] = mrs(s3_5_c15_c1_6);
+            return true;
          // Raw boot locks us out of AMX, fake it enough to boot XNU
          // We'll tell userspace we don't have it once booted
         case SYSREG_ISS(SYS_IMP_APL_AMXIDR_EL1):
@@ -928,6 +949,15 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 regs[rt] = 0;
             return true;
     }
+
+    /* Locked-SoC extra CLPC/PMU registers under s3_7_c15_c*_*: handle locklessly. */
+    if (!cpu_features->apple_sysregs_unlocked && FIELD_GET(ESR_ISS_MSR_OP0, iss) == 3 &&
+        FIELD_GET(ESR_ISS_MSR_OP1, iss) == 7 && FIELD_GET(ESR_ISS_MSR_CRn, iss) == 15) {
+        if (is_read)
+            regs[rt] = 0;
+        return true;
+    }
+
     return false;
 }
 
