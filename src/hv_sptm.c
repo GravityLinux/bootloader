@@ -75,6 +75,8 @@ static bool sptm_handle_dispatch(struct exc_info *ctx)
         } else if (domain == 0 && table == 9 && endpoint <= 12) {
             ctx->regs[0] = SPTM_STATUS_SUCCESS;
             handled = true;
+        } else if (domain == 3 && table == 0 && endpoint <= 3) {
+            handled = sptm_handle_ringgate(ctx, endpoint);
         }
     }
 
