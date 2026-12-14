@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-import io, sys, traceback, struct, array, bisect, os, plistlib, signal, runpy
+import io, sys, traceback, struct, array, bisect, os, plistlib, signal, runpy, secrets
 from construct import *
 
 from ..asm import ARMAsm
@@ -8,7 +8,7 @@ from ..proxy import IODEV, START, EVENT, EXC, EXC_RET, ExcInfo
 from ..utils import *
 from ..sysreg import *
 from ..macho import MachO, MachOLoadCmdType
-from ..adt import load_adt
+from ..adt import load_adt, ADTNode
 from .. import xnutools, shell
 
 from .gdbserver import *
@@ -127,6 +127,7 @@ class HV(Reloadable):
         self.virtio_devs = {}
         self.sptm_symbols = None
         self.sptm_panic_state_pa = 0
+        self.adt_alloc_size = 0
 
     def _reloadme(self):
         super()._reloadme()
@@ -1870,7 +1871,8 @@ class HV(Reloadable):
         self.ram_size = self.u.ba.mem_size_actual
         guest_base += 16 << 20 # ensure guest starts within a 16MB aligned region of mapped RAM
         self.adt_base = guest_base
-        guest_base += align(self.u.ba.devtree_size)
+        self.adt_alloc_size = align(self.u.ba.devtree_size) + 0x4000
+        guest_base += self.adt_alloc_size
         tc_base = guest_base
         guest_base += align(tc_size)
         self.guest_base = guest_base
@@ -1905,7 +1907,7 @@ class HV(Reloadable):
         print(f"Adjusting addresses in ADT...")
         self.adt["chosen"]["memory-map"].SEPFW = (guest_base + sepfw_off, sepfw_length)
         self.adt["chosen"]["memory-map"].TrustCache = (tc_base, tc_size)
-        self.adt["chosen"]["memory-map"].DeviceTree = (self.adt_base, align(self.u.ba.devtree_size))
+        self.adt["chosen"]["memory-map"].DeviceTree = (self.adt_base, self.adt_alloc_size)
         self.adt["chosen"]["memory-map"].BootArgs = (guest_base + self.bootargs_off, bootargs_size)
         if hasattr(self.u.adt["chosen"]["memory-map"], "preoslog"):
             self.adt["chosen"]["memory-map"].preoslog = (guest_base + preoslog_off, preoslog_size)
@@ -1936,6 +1938,7 @@ class HV(Reloadable):
         self.tba.phys_base = phys_base
         self.tba.virt_base = 0xfffffe0010000000 + (phys_base & (32 * 1024 * 1024 - 1))
         self.tba.devtree = self.adt_base - phys_base + self.tba.virt_base
+        self.tba.devtree_size = self.adt_alloc_size
         self.tba.top_of_kernel_data = guest_base + image_size
 
         if use_xnu_symbols == True:
@@ -2234,6 +2237,358 @@ class HV(Reloadable):
                 f"Guest AMCC read-only range: 0x{ro_start:x}..0x{ro_end:x} "
                 "(virtualized)"
             )
+
+    @staticmethod
+    def _der_read(data, off=0):
+        b0 = data[off]
+        off += 1
+        if (b0 & 0x1f) == 0x1f:
+            val = 0
+            while True:
+                b = data[off]
+                off += 1
+                val = (val << 7) | (b & 0x7f)
+                if not (b & 0x80):
+                    break
+            tag = (b0, val)
+        else:
+            tag = b0
+        l = data[off]
+        off += 1
+        if l & 0x80:
+            n = l & 0x7f
+            l = int.from_bytes(data[off:off + n], "big")
+            off += n
+        return tag, data[off:off + l], off + l
+
+    @classmethod
+    def _der_children(cls, body):
+        out = []
+        off = 0
+        while off < len(body):
+            t, v, off = cls._der_read(body, off)
+            out.append((t, v))
+        return out
+
+    @classmethod
+    def _maybe_unwrap_im4p(cls, data):
+        if len(data) < 16 or data[0] != 0x30:
+            return None, data
+        try:
+            _, body, _ = cls._der_read(data, 0)
+            kids = cls._der_children(body)
+            if kids and kids[0] == (0x16, b"IMG4"):
+                kids = cls._der_children(kids[1][1])
+            if kids and kids[0] == (0x16, b"IM4P") and len(kids) >= 4:
+                return kids[1][1].decode("ascii"), kids[3][1]
+        except Exception:
+            pass
+        return None, data
+
+    @classmethod
+    def _parse_im4m_dict(cls, body):
+        res = {}
+        for _, entry_body in cls._der_children(body):
+            _, seq_body, _ = cls._der_read(entry_body, 0)
+            kids = cls._der_children(seq_body)
+            if len(kids) != 2:
+                continue
+            key = kids[0][1].decode("ascii", errors="replace")
+            val_tag, val_body = kids[1]
+            if val_tag == 0x31:
+                res[key] = cls._parse_im4m_dict(val_body)
+            else:
+                res[key] = val_body
+        return res
+
+    @classmethod
+    def _extract_im4m_manp(cls, data):
+        _, body, _ = cls._der_read(data, 0)
+        kids = cls._der_children(body)
+        if kids and kids[0] == (0x16, b"IMG4"):
+            for tag, val in kids:
+                if tag == 0xa0:
+                    _, body, _ = cls._der_read(val, 0)
+                    kids = cls._der_children(body)
+                    break
+        if not kids or kids[0] != (0x16, b"IM4M") or len(kids) < 3:
+            return None
+        man = cls._parse_im4m_dict(kids[2][1])
+        return man.get("MANB", {}).get("MANP")
+
+    def _write_bootargs(self):
+        if self.tba.revision <= 1:
+            self.iface.writemem(self.guest_base + self.bootargs_off, BootArgs_r1.build(self.tba))
+        elif self.tba.revision == 2:
+            self.iface.writemem(self.guest_base + self.bootargs_off, BootArgs_r2.build(self.tba))
+        elif self.tba.revision == 3:
+            self.iface.writemem(self.guest_base + self.bootargs_off, BootArgs_r3.build(self.tba))
+
+    def _patch_cl4_code(self, code_bytes):
+        a = array.array("I", code_bytes)
+        nop = 0xd503201f
+
+        def sysreg_opcode(read, op0, op1, crn, crm, op2):
+            base = 0xd5300000 if read else 0xd5100000
+            return base | (op0 << 19) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5)
+
+        gl1_to_el1 = {}
+        gl1_pairs = [
+            ((3, 6, 15, 10, 1), (3, 0, 13, 0, 4)),  # TPIDR_GL1 -> TPIDR_EL1
+            ((3, 6, 15, 10, 2), (3, 0, 12, 0, 0)),  # VBAR_GL1  -> VBAR_EL1
+            ((3, 6, 15, 10, 3), (3, 0,  4, 0, 0)),  # SPSR_GL1  -> SPSR_EL1
+            ((3, 6, 15, 10, 5), (3, 0,  5, 2, 0)),  # ESR_GL1   -> ESR_EL1
+            ((3, 6, 15, 10, 6), (3, 0,  4, 0, 1)),  # ELR_GL1   -> ELR_EL1
+            ((3, 6, 15, 10, 7), (3, 0,  6, 0, 0)),  # FAR_GL1   -> FAR_EL1
+            ((3, 6, 15,  0, 1), (3, 0,  5, 1, 1)),  # AFSR1_GL1 -> AFSR1_EL1
+        ]
+        for gl1, el1 in gl1_pairs:
+            for is_read in (False, True):
+                gl1_to_el1[sysreg_opcode(is_read, *gl1)] = sysreg_opcode(is_read, *el1)
+
+        aspsr_rd = sysreg_opcode(True,  3, 6, 15, 10, 4)
+        aspsr_wr = sysreg_opcode(False, 3, 6, 15, 10, 4)
+
+        hvc_sysregs = {
+            0xd53ef1a0: 0x1c0,  # mrs SPRR_PERM_EL0
+            0xd51ef1a0: 0x1e0,  # msr SPRR_PERM_EL0
+            0xd53ef1c0: 0x200,  # mrs SPRR_PERM_EL1
+            0xd51ef1c0: 0x220,  # msr SPRR_PERM_EL1
+        }
+
+        nop_msr = {
+            0xd51cf100,   # msr KERNKEYLO_EL1   (s3_4_c15_c1_0)
+            0xd51cf120,   # msr KERNKEYHI_EL1   (s3_4_c15_c1_1)
+            0xd51cfdc0,   # msr s3_4_c15_c13_6  (Apple PAC key)
+            0xd51cfde0,   # msr s3_4_c15_c13_7  (Apple PAC key)
+            0xd519f1a0,   # msr AGTCNTRDIR_EL1  (s3_1_c15_c1_5)
+            0xd51cfec0,   # msr AGTCNTRDIR_EL12 (s3_4_c15_c14_6)
+            0xd51cf180,   # msr AMX_CTL_EL1     (s3_4_c15_c1_4)
+            0xd519f740,   # msr alternate PMCR1 (s3_1_c15_c7_2)
+            0xd51c12a0,   # msr SMPRIMAP_EL2    (s3_4_c1_c2_5)
+            0xd51cfc00,   # msr guarded c12 state (s3_4_c15_c12_0)
+            0xd519fd80,   # msr Apple physical timer ctl (s3_1_c15_c13_4)
+            0xd51df1c0,   # msr guarded impdef (s3_5_c15_c1_6)
+            0xd51df2c0,   # msr WATCHDOGDIAG0 (s3_5_c15_c2_6)
+            0xd51cffc0,   # msr JCTL_EL0       (s3_4_c15_c15_6)
+            0xd51ef300,   # msr SPRR_UMPRR_EL1 (s3_6_c15_c3_0)
+        }
+
+        stats = {"gl1": 0, "aspsr": 0, "genter": 0, "gexit": 0, "sprr": 0, "nop": 0}
+        for i, insn in enumerate(a):
+            if (insn & 0xfffffc00) == 0x00201400:
+                if insn == 0x00201400:
+                    a[i] = 0xd69f03e0  # gexit -> eret
+                    stats["gexit"] += 1
+                    continue
+                if (insn & 0xfffffc20) == 0x00201420:
+                    imm = insn & 0x1f
+                    a[i] = self.hvc(imm)
+                    stats["genter"] += 1
+                    continue
+            op = insn & ~0x1f
+            rt = insn & 0x1f
+            if op in gl1_to_el1:
+                a[i] = gl1_to_el1[op] | rt
+                stats["gl1"] += 1
+            elif op == aspsr_rd or op == 0xd53ef300:
+                a[i] = 0xaa1f03e0 | rt  # mov xRt, xzr
+                stats["aspsr"] += 1
+            elif op == aspsr_wr:
+                a[i] = nop
+                stats["aspsr"] += 1
+            elif op in hvc_sysregs:
+                a[i] = self.hvc(hvc_sysregs[op] | rt)
+                stats["sprr"] += 1
+            elif op in nop_msr:
+                a[i] = nop
+                stats["nop"] += 1
+
+        print(f"Patched cL4 kernel code: {stats}")
+        return a.tobytes()
+
+    def load_exclave(self, bundle_path, trustcache_path, catalog_path):
+        with open(bundle_path, "rb") as f:
+            raw = f.read()
+        if raw[8:12] in (b"BUND", b"DNUB"):
+            bundle = bytearray(raw)
+        else:
+            fourcc, payload = self._maybe_unwrap_im4p(raw)
+            if fourcc is None or payload[8:12] not in (b"BUND", b"DNUB"):
+                raise RuntimeError("Expected raw BUND or IM4P/IMG4 ExclaveCore bundle")
+            print(f"Unwrapped ExclaveCore bundle ({fourcc}, 0x{len(payload):x} bytes)")
+            bundle = bytearray(payload)
+
+        # Locate the Type-4 BUND DER configuration in the bundle.
+        marker = bundle.find(b"__MACHO__TEXTOFF")
+        if marker < 0:
+            raise RuntimeError("Could not find Type-4 BUND DER metadata in ExclaveCore bundle")
+        der_off = None
+        for cand in range(max(0, marker - 0x4000), marker):
+            if bundle[cand] == 0x30 and bundle[cand + 1] in (0x82, 0x83):
+                n = bundle[cand + 1] & 0x7f
+                l = int.from_bytes(bundle[cand + 2:cand + 2 + n], "big")
+                if cand + 2 + n + l > marker and cand + 2 + n + l <= len(bundle):
+                    der_off = cand
+                    break
+        if der_off is None:
+            raise RuntimeError("Could not locate DER sequence start in ExclaveCore bundle")
+
+        _, der_body, _ = self._der_read(bundle, der_off)
+        top_kids = self._der_children(der_body)
+        # Component entries are in the 5th sequence (index 4).
+        data_offs, le_offs, le_ends = [], [], []
+        kern_hdr_off = None
+        kern_text_sz = 0
+        for _, comp_body in self._der_children(top_kids[4][1]):
+            comp_kids = self._der_children(comp_body)
+            kv = {}
+            for _, pair_body in self._der_children(comp_kids[1][1]):
+                pk = self._der_children(pair_body)
+                k = pk[0][1].decode("ascii")
+                if pk[1][0] == 2:
+                    v = int.from_bytes(pk[1][1], "big")
+                else:
+                    v = pk[1][1].decode("ascii", errors="replace")
+                kv[k] = v
+            if kv.get("__COMPONENTNAME") == "kernel":
+                kern_hdr_off = kv["__MACHOHEADEROFF"]
+                kern_text_sz = kv["__MACHO__TEXTSZ"]
+            if "__MACHO__DATAOFF" in kv:
+                data_offs.append(kv["__MACHO__DATAOFF"])
+            if "__MACHO__LINKEDITOFF" in kv:
+                le_offs.append(kv["__MACHO__LINKEDITOFF"])
+                le_ends.append(kv["__MACHO__LINKEDITOFF"] + kv.get("__MACHO__LINKEDITSZ", 0))
+            if "__MACHO__PDATAOFF" in kv:
+                le_ends.append(kv["__MACHO__PDATAOFF"] + kv.get("__MACHO__PDATASZ", 0))
+
+        rx_off = 0
+        rw_off = min(data_offs)
+        le_off = min(le_offs)
+        ro_off = max(le_ends)
+        bund_end = align(len(bundle))
+        if len(bundle) < bund_end:
+            bundle.extend(b"\x00" * (bund_end - len(bundle)))
+
+        # Parse kernel Mach-O header to get CL4-virt and CL4-entry.
+        magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<8I", bundle, kern_hdr_off)
+        assert magic == 0xfeedfacf, f"Bad cL4 kernel Mach-O magic {magic:#x}"
+        pos = kern_hdr_off + 32
+        cl4_virt = None
+        cl4_entry = None
+        for _ in range(ncmds):
+            cmd, cmdsize = struct.unpack_from("<2I", bundle, pos)
+            if cmd == 0x19:
+                segname, vmaddr, vmsize = struct.unpack_from("<16s2Q", bundle, pos + 8)
+                if segname.startswith(b"__TEXT\x00"):
+                    cl4_virt = vmaddr
+            elif cmd == 0x05:
+                regs = struct.unpack_from("<33Q", bundle, pos + 16)
+                cl4_entry = regs[32]
+            pos += cmdsize
+        assert cl4_virt is not None and cl4_entry is not None
+
+        # Patch cL4 kernel executable code (*_GL1 -> *_EL1, genter -> hvc, gexit -> eret).
+        bundle[0:kern_text_sz] = self._patch_cl4_code(bytes(bundle[0:kern_text_sz]))
+
+        cursor = align(self.tba.top_of_kernel_data)
+        bund_pa = cursor
+        cursor += bund_end
+        dummy_pa = cursor
+        cursor += 0x4000
+
+        print(f"Loading ExclaveCore bundle at 0x{bund_pa:x} (0x{bund_end:x} bytes)...")
+        print(f"  CL4-rx: 0x{bund_pa + rx_off:x} (0x{rw_off - rx_off:x})")
+        print(f"  CL4-rw: 0x{bund_pa + rw_off:x} (0x{le_off - rw_off:x})")
+        print(f"  CL4-le: 0x{bund_pa + le_off:x} (0x{ro_off - le_off:x})")
+        print(f"  CL4-ro: 0x{bund_pa + ro_off:x} (0x{bund_end - ro_off:x})")
+        print(f"  CL4-virt: 0x{cl4_virt:x}, CL4-entry: 0x{cl4_entry:x}, CL4-dummypage: 0x{dummy_pa:x}")
+
+        self.u.compressed_writemem(bund_pa, bytes(bundle), True)
+        self.p.dc_cvau(bund_pa, bund_end)
+        self.p.ic_ivau(bund_pa, bund_end)
+        self.p.memset8(dummy_pa, 0, 0x4000)
+
+        mm = self.adt["chosen"]["memory-map"]
+        def set_mm_region(name, addr, size):
+            mm._properties[name] = struct.pack("<2Q", addr, size)
+            mm._types.pop(name, None)
+
+        set_mm_region("CL4-rx", bund_pa + rx_off, rw_off - rx_off)
+        set_mm_region("CL4-rw", bund_pa + rw_off, le_off - rw_off)
+        set_mm_region("CL4-le", bund_pa + le_off, ro_off - le_off)
+        set_mm_region("CL4-ro", bund_pa + ro_off, bund_end - ro_off)
+        set_mm_region("CL4-entry", cl4_entry, 0)
+        set_mm_region("CL4-virt", cl4_virt, 0)
+        set_mm_region("CL4-dummypage", dummy_pa, 0x4000)
+
+        # Populate /chosen/exclave-memory-map, /chosen/exclave-misc, and entropy.
+        chosen = self.adt["chosen"]
+        if "cl4-entropy" not in chosen._properties:
+            chosen._properties["cl4-entropy"] = secrets.token_bytes(0xc0)
+            chosen._types.pop("cl4-entropy", None)
+        if "exclaves-enabled" not in self.adt["product"]._properties:
+            self.adt["product"]._properties["exclaves-enabled"] = struct.pack("<I", 1)
+            self.adt["product"]._types.pop("exclaves-enabled", None)
+
+        try:
+            emm = chosen["exclave-memory-map"]
+        except KeyError:
+            emm = ADTNode(path="/chosen/", parent=chosen)
+            emm._properties["name"] = "exclave-memory-map"
+            chosen._children.append(emm)
+
+        for child_name, path in (
+            ("ExclaveOSIntegrityCatalog", catalog_path),
+            ("ExclaveOSTrustCache", trustcache_path),
+        ):
+            if not path:
+                continue
+            with open(path, "rb") as f:
+                raw_file = f.read()
+            fourcc, payload = self._maybe_unwrap_im4p(raw_file)
+            pa = cursor
+            cursor += align(len(payload))
+            tag_desc = f" ({fourcc})" if fourcc else ""
+            print(f"Loading {child_name}{tag_desc} at 0x{pa:x} (0x{len(payload):x} bytes)...")
+            self.u.compressed_writemem(pa, payload, True)
+            child = ADTNode(path="/chosen/exclave-memory-map/", parent=emm)
+            child._properties["name"] = child_name
+            child._properties["range"] = struct.pack("<2Q", pa, len(payload))
+            child._properties["flags"] = struct.pack("<I", 0)
+            emm._children.append(child)
+
+        try:
+            emisc = chosen["exclave-misc"]
+        except KeyError:
+            emisc = ADTNode(path="/chosen/", parent=chosen)
+            emisc._properties["name"] = "exclave-misc"
+            chosen._children.append(emisc)
+        emisc._properties["bootargstring"] = self.tba.cmdline.encode("ascii") + b"\x00"
+        emisc._types.pop("bootargstring", None)
+
+        self.tba.top_of_kernel_data = cursor
+        self._write_bootargs()
+
+    def populate_manifest_love(self):
+        try:
+            mp = self.adt["chosen"]["manifest-properties"]
+        except KeyError:
+            return
+        if "love" in mp._properties:
+            return
+        try:
+            lpol_addr, lpol_size = self.adt["chosen"]["boot-object-manifests"].lpol
+        except (KeyError, AttributeError):
+            return
+        raw_lpol = self.iface.readmem(lpol_addr, lpol_size)
+        manp = self._extract_im4m_manp(raw_lpol)
+        if not manp or "love" not in manp:
+            return
+        love = manp["love"]
+        mp._properties["love"] = love
+        mp._types.pop("love", None)
+        print(f"Populated /chosen/manifest-properties/love = {love.decode('ascii', errors='replace')}")
 
     def update_pac_mask(self):
         tcr = TCR(self.u.mrs(TCR_EL12))
