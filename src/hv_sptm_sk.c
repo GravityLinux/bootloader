@@ -13,8 +13,10 @@
 #define SPTM_XNU_MAIR_27  0x0c0d00f001a040ffULL
 #define SPTM_XNU_SCTLR_27 0x10001c103414593dULL
 
-#define SPTM_CTRL_RETURN_TO_CALLER 1
-#define SPTM_CTRL_PANIC            2
+#define SPTM_CTRL_RETURN_TO_CALLER      1
+#define SPTM_CTRL_PANIC                 2
+#define SPTM_CTRL_EXCEPTION_STATE_SAVED 3
+#define SPTM_CTRL_RESUME_SK             6
 
 #define SPTM_PSTATE_EL1H_MASKED 0x3c5ULL
 
@@ -332,6 +334,40 @@ bool sptm_handle_sk_bootstrap(struct exc_info *ctx, u32 endpoint)
     }
 }
 
+bool sptm_handle_ringgate(struct exc_info *ctx, u32 endpoint)
+{
+    (void)endpoint;
+    if (!sptm.cl4_enabled || !sptm.sk_tables[0].valid) {
+        printf("HV: RingGate call without registered cL4 table 0 (ep=%u)\n", endpoint);
+        return false;
+    }
+    if (!(sptm.sk_tables[0].caller_mask & BIT(1))) {
+        printf("HV: RingGate table 0 does not allow XNU caller\n");
+        return false;
+    }
+
+    struct sptm_rg_cpu *rg = &sptm.rg_cpus[ctx->cpu_id];
+    u64 arg_regs[8];
+    u64 x16 = ctx->regs[16];
+    memcpy(arg_regs, ctx->regs, sizeof(arg_regs));
+
+    /* Save XNU's live execution context AND separate RingGate caller continuation. */
+    sptm_save_full_ctx(&rg->xnu_ctx, ctx);
+    rg->rg_caller_ctx = rg->xnu_ctx;
+
+    /* Switch to cL4's execution context and enter its registered table-0 entrypoint. */
+    sptm_load_full_ctx(&rg->cl4_ctx, ctx);
+    memcpy(ctx->regs, arg_regs, sizeof(arg_regs));
+    ctx->regs[16] = x16;
+    ctx->elr = sptm.sk_tables[0].entry_va;
+    ctx->spsr = SPTM_PSTATE_EL1H_MASKED;
+
+    rg->domain = SPTM_DOMAIN_CL4;
+    rg->rg_active = true;
+    rg->rg_interrupted = false;
+    return true;
+}
+
 static bool sptm_complete_cl4_bootstrap(struct exc_info *ctx, struct sptm_rg_cpu *rg)
 {
     u64 final_cursor = ctx->regs[0];
@@ -384,11 +420,28 @@ bool sptm_handle_control(struct exc_info *ctx, u8 cmd)
     struct sptm_rg_cpu *rg = &sptm.rg_cpus[ctx->cpu_id];
 
     switch (cmd) {
-        case SPTM_CTRL_RETURN_TO_CALLER:
+        case SPTM_CTRL_RETURN_TO_CALLER: {
             if (rg->cl4_bootstrapping)
                 return sptm_complete_cl4_bootstrap(ctx, rg);
-            printf("HV: cL4 RETURN_TO_CALLER outside bootstrap (CPU %lu)\n", ctx->cpu_id);
-            return false;
+
+            if (!rg->rg_active) {
+                printf("HV: cL4 RETURN_TO_CALLER with no active RingGate call (CPU %lu)\n",
+                       ctx->cpu_id);
+                return false;
+            }
+
+            u64 ret_regs[8];
+            memcpy(ret_regs, ctx->regs, sizeof(ret_regs));
+
+            sptm_save_full_ctx(&rg->cl4_ctx, ctx);
+            sptm_load_full_ctx(&rg->rg_caller_ctx, ctx);
+            memcpy(ctx->regs, ret_regs, sizeof(ret_regs));
+
+            rg->domain = SPTM_DOMAIN_XNU;
+            rg->rg_active = false;
+            rg->rg_interrupted = false;
+            return true;
+        }
         case SPTM_CTRL_PANIC:
             printf("HV: SPTM PANIC (domain=%u) on CPU %lu! x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx "
                    "elr=0x%lx\n",
@@ -396,6 +449,81 @@ bool sptm_handle_control(struct exc_info *ctx, u8 cmd)
                    ctx->elr);
             hv_exc_proxy(ctx, START_HV, HV_XNU_PANIC, NULL);
             return true;
+        case SPTM_CTRL_EXCEPTION_STATE_SAVED: {
+            u64 vec_type = ctx->regs[0];
+            if (!rg->rg_active || !sptm.xnu_exc_return_va) {
+                printf("HV: cL4 EXCEPTION_STATE_SAVED without active call or exc_return "
+                       "(vec=%lu active=%d exc_ret=0x%lx)\n",
+                       vec_type, rg->rg_active, sptm.xnu_exc_return_va);
+                return false;
+            }
+
+            /* Save cL4 execution state without completing the RingGate call. */
+            sptm_save_full_ctx(&rg->cl4_ctx, ctx);
+
+            /* Restore XNU's execution and ABI context, then inject architectural exception. */
+            u64 saved_xnu_spsr = rg->xnu_ctx.spsr_el2;
+            u64 xnu_vbar = rg->xnu_ctx.vbar_el1;
+            u64 base_off = 0x200; /* EL1h */
+            u64 mode = saved_xnu_spsr & 0xf;
+            if (mode == 0x4)
+                base_off = 0x000; /* EL1t */
+            else if (mode == 0x0)
+                base_off = 0x400; /* EL0_64 */
+
+            u64 kind_off = 0x000;
+            switch (vec_type) {
+                case 0: /* IRQ */
+                    kind_off = 0x080;
+                    break;
+                case 1: /* FIQ */
+                    kind_off = 0x100;
+                    break;
+                case 2: /* SError */
+                    kind_off = 0x180;
+                    break;
+                case 3: /* Sync */
+                default:
+                    kind_off = 0x000;
+                    break;
+            }
+
+            sptm_load_full_ctx(&rg->xnu_ctx, ctx);
+            msr(ELR_EL12, sptm.xnu_exc_return_va);
+            msr(SPSR_EL12, saved_xnu_spsr);
+            sysop("isb");
+
+            ctx->elr = xnu_vbar + base_off + kind_off;
+            ctx->spsr = SPTM_PSTATE_EL1H_MASKED;
+
+            rg->domain = SPTM_DOMAIN_XNU;
+            rg->rg_interrupted = true;
+            return true;
+        }
+        case SPTM_CTRL_RESUME_SK: {
+            if (!rg->rg_active || !sptm.sk_tables[0].valid) {
+                printf("HV: XNU RESUME_SK without active RingGate call (CPU %lu)\n", ctx->cpu_id);
+                return false;
+            }
+
+            u64 arg_regs[8];
+            u64 x16 = ctx->regs[16];
+            memcpy(arg_regs, ctx->regs, sizeof(arg_regs));
+
+            /* Save XNU's live state (leaving rg_caller_ctx intact!). */
+            sptm_save_full_ctx(&rg->xnu_ctx, ctx);
+
+            /* Resume cL4 at its standard table-0 entrypoint. */
+            sptm_load_full_ctx(&rg->cl4_ctx, ctx);
+            memcpy(ctx->regs, arg_regs, sizeof(arg_regs));
+            ctx->regs[16] = x16;
+            ctx->elr = sptm.sk_tables[0].entry_va;
+            ctx->spsr = SPTM_PSTATE_EL1H_MASKED;
+
+            rg->domain = SPTM_DOMAIN_CL4;
+            rg->rg_interrupted = false;
+            return true;
+        }
         default:
             printf("HV: unknown SPTM control command %u (x16=0x%lx elr=0x%lx)\n", cmd, ctx->regs[16],
                    ctx->elr);
