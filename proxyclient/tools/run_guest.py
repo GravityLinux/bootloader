@@ -55,6 +55,12 @@ parser.add_argument('--strip-node', action="append", default=[], metavar='SUBSTR
 parser.add_argument('-r', '--raw', action="store_true")
 parser.add_argument('-E', '--entry-point', action="store", type=int, help="Entry point for the raw image", default=0x800)
 parser.add_argument('-a', '--append-payload', type=pathlib.Path, action="append", default=[])
+parser.add_argument('--exclave-bundle', type=pathlib.Path, default=None,
+                    help='ExclaveCore bundle (raw BUND or IM4P/IMG4).')
+parser.add_argument('--exclave-trustcache', type=pathlib.Path, default=None,
+                    help='ExclaveOS trust cache payload (raw or IM4P/IMG4).')
+parser.add_argument('--exclave-integrity-catalog', type=pathlib.Path, default=None,
+                    help='ExclaveOS integrity catalog payload (raw or IM4P/IMG4).')
 parser.add_argument('-v', '--volume', type=volumespec, action='append',
                     help='Attach a 9P virtio device for file export to the guest. The argument is a host path to the '
                          'exported tree, joined by colon (\':\') with a tag under which the tree will be advertised '
@@ -62,6 +68,10 @@ parser.add_argument('-v', '--volume', type=volumespec, action='append',
 parser.add_argument('payload', type=pathlib.Path)
 parser.add_argument('boot_args', default=[], nargs="*")
 args = parser.parse_args()
+
+if any((args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)) and not all(
+        (args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)):
+    parser.error("--exclave-bundle, --exclave-trustcache and --exclave-integrity-catalog must be used together")
 
 from m1n1.proxy import *
 from m1n1.proxyutils import *
@@ -117,8 +127,8 @@ if args.strip_node:
 if args.debug_xnu:
     hv.adt["chosen"].debug_enabled = 1
 
-# Exclaves are not yet supported by the locked-Apple-sysreg guest path.
-if not args.raw and not u.cpu_features.apple_sysregs_unlocked:
+# Strip exclave nodes only when running without an ExclaveCore bundle.
+if not args.raw and not u.cpu_features.apple_sysregs_unlocked and not args.exclave_bundle:
     for name in ("/arm-io/exdisplaypipe", "/arm-io/exdisplaypipe-s-proxy",
                  "/arm-io/dcp-exclave-ioreporting", "/arm-io/dcp-exclave-mailbox"):
         try:
@@ -165,6 +175,12 @@ if args.raw:
     hv.load_raw(payload.read(), args.entry_point)
 else:
     hv.load_macho(payload, symfile=symfile)
+
+if args.exclave_bundle:
+    hv.load_exclave(args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)
+
+if not args.raw and not u.cpu_features.apple_sysregs_unlocked:
+    hv.populate_manifest_love()
 
 if not args.raw and not u.cpu_features.apple_sysregs_unlocked:
     sptm_symbols = tuple(
