@@ -33,7 +33,7 @@ struct spin_table {
     u64 target;
     u64 args[4];
     u64 retval;
-};
+} __attribute__((aligned(64)));
 
 void *_reset_stack;
 void *_reset_stack_el1;
@@ -45,9 +45,9 @@ u8 dummy_stack_el1[DUMMY_STACK_SIZE]; // EL1 stack if EL3 exists
 u8 *secondary_stacks[MAX_CPUS] = {dummy_stack};
 u8 *secondary_stacks_el3[MAX_EL3_CPUS];
 
-static bool wfe_mode = false;
+static volatile bool wfe_mode __attribute__((aligned(64))) = false;
 
-static int target_cpu;
+static volatile int target_cpu __attribute__((aligned(64)));
 static int cpu_nodes[MAX_CPUS];
 static struct spin_table spin_table[MAX_CPUS];
 static u64 pmgr_reg;
@@ -153,6 +153,8 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u32 core_ma
     memset(&spin_table[index], 0, sizeof(struct spin_table));
 
     target_cpu = index;
+    dc_civac_range(&spin_table[index], sizeof(struct spin_table));
+    dc_civac_range((void *)&target_cpu, sizeof(target_cpu));
     secondary_stacks[index] = memalign(0x4000, SECONDARY_STACK_SIZE);
     if (has_el3()) {
         secondary_stacks_el3[index] = memalign(0x4000, SECONDARY_STACK_SIZE);
@@ -182,7 +184,8 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u32 core_ma
     write32(cpu_start_base + 0x8 + 4 * cluster, 1 << core);
 
     for (i = 0; i < 100; i++) {
-        sysop("dmb ld");
+        dc_civac_range(&spin_table[index], sizeof(struct spin_table));
+        sysop("dsb sy");
         if (spin_table[index].flag)
             break;
         udelay(1000);
@@ -484,6 +487,7 @@ void smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3)
     target->args[3] = arg3;
     sysop("dmb sy");
     target->target = (u64)func;
+    dc_civac_range(target, sizeof(*target));
     sysop("dsb sy");
 
     if (wfe_mode)
@@ -491,8 +495,15 @@ void smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3)
     else
         smp_send_ipi(cpu);
 
-    while (target->flag == flag)
-        sysop("dmb sy");
+    u64 spins = 0;
+    while (target->flag == flag) {
+        dc_civac_range(target, sizeof(*target));
+        sysop("dsb sy");
+        if ((++spins & 0xffff) == 0) {
+            sysop("sev");
+            smp_send_ipi(cpu);
+        }
+    }
 }
 
 u64 smp_wait(int cpu)
@@ -502,8 +513,10 @@ u64 smp_wait(int cpu)
 
     struct spin_table *target = &spin_table[cpu];
 
-    while (target->target)
-        sysop("dmb sy");
+    while (target->target) {
+        dc_civac_range(target, sizeof(*target));
+        sysop("dsb sy");
+    }
 
     return target->retval;
 }
@@ -511,6 +524,7 @@ u64 smp_wait(int cpu)
 void smp_set_wfe_mode(bool new_mode)
 {
     wfe_mode = new_mode;
+    dc_civac_range((void *)&wfe_mode, sizeof(wfe_mode));
     sysop("dsb sy");
 
     for (int cpu = 0; cpu < MAX_CPUS; cpu++)
