@@ -145,11 +145,31 @@ static int usb_drd_get_regs(u32 idx, struct usb_drd_regs *regs)
     return 0;
 }
 
+static bool usb_drd_device_disabled(u32 idx)
+{
+    if (chip_id == T8140 && idx)
+        return true;
+
+    char drd_path[sizeof(FMT_DRD_PATH)];
+    snprintf(drd_path, sizeof(drd_path), FMT_DRD_PATH, idx);
+    if (chip_id == T8140)
+        strcpy(drd_path, "/arm-io/usb-drd");
+
+    int offset = adt_path_offset(adt, drd_path);
+    if (offset < 0)
+        return true;
+
+    return adt_getprop(adt, offset, "usb-device-disable", NULL) != NULL;
+}
+
 int usb_phy_bringup(u32 idx)
 {
     char path[24];
 
     if (idx >= USB_IODEV_COUNT)
+        return -1;
+
+    if (usb_drd_device_disabled(idx))
         return -1;
 
     struct usb_drd_regs usb_regs;
@@ -196,6 +216,8 @@ int usb_phy_bringup(u32 idx)
 dwc3_dev_t *usb_iodev_bringup(u32 idx)
 {
     if (chip_id == T8140 && !usb_is_initialized)
+        return NULL;
+    if (usb_drd_device_disabled(idx))
         return NULL;
     dart_dev_t *usb_dart = usb_dart_init(idx);
     if (!usb_dart)
