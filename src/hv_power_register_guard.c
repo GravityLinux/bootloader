@@ -100,7 +100,7 @@ static bool power_guard_hook(struct exc_info *ctx, u64 ipa, u64 *value, bool wri
 
 int hv_map_power_register_guard(void)
 {
-    if (chip_id != T8132 && chip_id != T8140 && chip_id != T6040 && chip_id != T6041)
+    if (cpu_features->apple_sysregs_unlocked)
         return 0;
 
     int cpus = adt_path_offset(adt, "/cpus");
