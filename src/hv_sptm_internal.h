@@ -151,28 +151,63 @@
 #define SPTM_DART_IGNORE_SECONDARY BIT(1)
 #define SPTM_DART_UNGANG_SHARED_PS BIT(2)
 
-#define SPTM_FRAME_KERNEL_CODE             6
-#define SPTM_FRAME_KERNEL_ROOT             8
-#define SPTM_FRAME_PAGE_TABLE              9
-#define SPTM_FRAME_USER_ROOT               18
-#define SPTM_FRAME_SHARED_ROOT             19
-#define SPTM_FRAME_XNU_ROOT                20
-#define SPTM_FRAME_SHARED_PT               21
-#define SPTM_FRAME_ROZONE_PT               22
-#define SPTM_FRAME_COMMPAGE_PT             23
-#define SPTM_FRAME_STAGE2_ROOT             33
-#define SPTM_FRAME_STAGE2_PT               34
-#define SPTM_FRAME_SUBPAGE                 40
-#define SPTM_FRAME_DEFAULT                 11
-#define SPTM_FRAME_RO                      12
-#define SPTM_FRAME_XNU_IOMMU               24
-#define SPTM_FRAME_XNU_IO                  26
-#define SPTM_FRAME_PROTECTED_IO            27
-#define SPTM_FRAME_COPROCESSOR_RO_IO       28
-#define SPTM_FRAME_XNU_COMMPAGE_RW         29
-#define SPTM_FRAME_RESTRICTED_IO           38
-#define SPTM_FRAME_RESTRICTED_IO_TELEMETRY 39
-#define SPTM_FRAME_SK_IO                   65
+#define SPTM_FRAME_INVALID 0xff
+
+struct sptm_frame_types {
+    u8 untyped;
+    u8 unused;
+    u8 sptm_default;
+    u8 sptm_ro;
+    u8 sptm_code;
+    u8 sptm_txm_code;
+    u8 kernel_code;
+    u8 kernel_code_dbg_rw;
+    u8 kernel_root;
+    u8 page_table;
+    u8 iommu_bootstrap;
+    u8 xnu_default;
+    u8 xnu_ro;
+    u8 xnu_ro_dbg_rw;
+    u8 xnu_user_exec;
+    u8 xnu_user_debug;
+    u8 xnu_user_jit;
+    u8 xnu_user_tpro;
+    u8 user_root;
+    u8 shared_root;
+    u8 xnu_pt;
+    u8 shared_pt;
+    u8 rozone_pt;
+    u8 commpage_pt;
+    u8 xnu_iommu;
+    u8 xnu_rozone;
+    u8 xnu_io;
+    u8 protected_io;
+    u8 coprocessor_ro_io;
+    u8 commpage_rw;
+    u8 commpage_ro;
+    u8 commpage_rx;
+    u8 tag_storage;
+    u8 stage2_root;
+    u8 stage2_pt;
+    u8 kernel_restricted;
+    u8 cputrace_pa;
+    u8 cputrace_va;
+    u8 restricted_io;
+    u8 restricted_io_ro;
+    u8 restricted_io_telemetry;
+    u8 subpage;
+    u8 txm_default;
+    u8 txm_free_list;
+    u8 txm_bulk_data;
+    u8 txm_bulk_data_ro;
+    u8 txm_sep_secure_channel;
+    u8 sk_default;
+    u8 sk_shared_ro;
+    u8 sk_shared_rw;
+    u8 sk_io;
+    u8 sk_xnu_content;
+    u8 count;
+};
 
 #define SPTM_COMMPAGE_USER_TIMEBASE_OFFSET 0x90
 #define SPTM_COMMPAGE_CONT_HWCLOCK_OFFSET  0x91
@@ -307,6 +342,8 @@ struct sptm_nvme {
 
 struct sptm_state {
     bool enabled;
+    bool abi_27;
+    struct sptm_frame_types ft;
     size_t host_rt_restore_count;
     u64 host_rt_restore_pages[SPTM_MAX_SCRATCH_ENTRIES];
     u64 managed_start;
@@ -374,8 +411,12 @@ bool sptm_dart_init(struct exc_info *ctx, struct sptm_dart *dart);
 bool sptm_handle_dart(struct exc_info *ctx, u32 endpoint);
 
 /* Frame ownership */
+void sptm_init_frame_types(bool abi_27);
+u8 sptm_frame_kind(u8 type);
 bool sptm_is_table_type(u8 type);
 bool sptm_is_root_type(u8 type);
+bool sptm_is_io_type(u8 type);
+bool sptm_is_sk_cpu_type(u8 type);
 u8 *sptm_frame_entry(u64 pa);
 void sptm_adjust_table_valid(u64 slot, int delta);
 

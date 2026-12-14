@@ -42,10 +42,10 @@ static bool sptm_switch_root(struct exc_info *ctx)
     u64 root = ctx->regs[0] & 0x0000ffffffffffffULL;
     struct sptm_surt_root *surt = sptm_find_surt_root(root);
     u8 *entry = surt ? NULL : sptm_frame_entry(root);
-    u8 type = surt ? SPTM_FRAME_SUBPAGE : entry[2];
+    u8 type = surt ? sptm.ft.subpage : entry[2];
     u64 asid = surt ? surt->asid : read16((u64)entry + 10);
 
-    if (type == SPTM_FRAME_KERNEL_ROOT)
+    if (type == sptm.ft.kernel_root)
         msr(TTBR1_EL12, root);
     else
         msr(TTBR0_EL12, root | (asid << 48));

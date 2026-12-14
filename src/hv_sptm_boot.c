@@ -314,13 +314,13 @@ static void sptm_boot_type_kernel_frames(struct sptm_boot_context *context)
         if (command->type == MACHO_LC_SEGMENT_64) {
             const struct macho_segment_64 *segment = (const void *)command;
             u8 priority = 1;
-            u8 type = SPTM_FRAME_RO;
+            u8 type = sptm.ft.xnu_ro;
             if (segment->initial_protection & MACHO_VM_PROT_EXEC) {
                 priority = 3;
-                type = SPTM_FRAME_KERNEL_CODE;
+                type = sptm.ft.kernel_code;
             } else if (segment->initial_protection & MACHO_VM_PROT_WRITE) {
                 priority = 2;
-                type = SPTM_FRAME_DEFAULT;
+                type = sptm.ft.xnu_default;
             }
             u64 start = ALIGN_DOWN(segment->vm_address, SPTM_PAGE_SIZE);
             u64 end = ALIGN_UP(segment->vm_address + segment->vm_size, SPTM_PAGE_SIZE);
@@ -374,6 +374,9 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     memset(&sptm_boot, 0, sizeof(sptm_boot));
     memset(&sptm, 0, sizeof(sptm));
     spin_init(&sptm.service_lock);
+    sptm.abi_27 =
+        !(chip_id == T8132 || chip_id == T6040 || chip_id == T6041 || chip_id == T8140);
+    sptm_init_frame_types(sptm.abi_27);
     void *firmware_adt = adt;
     adt = (void *)guest_adt;
 
@@ -533,25 +536,23 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
 
     // Seed frames already live at handoff; XNU types the remaining RAM as it claims it.
     for (size_t frame = 0; frame < managed_pages; frame++)
-        context.frame_table[frame * SPTM_FRAME_ENTRY_SIZE + 2] = SPTM_FRAME_DEFAULT;
+        context.frame_table[frame * SPTM_FRAME_ENTRY_SIZE + 2] = sptm.ft.xnu_default;
     context.frame_priority =
         sptm_alloc_zero(&context.allocator, managed_pages, SPTM_CACHE_LINE_SIZE);
     sptm_boot_type_kernel_frames(&context);
     // INIT_STATE never sees these objects.
-    sptm_boot_set_frame(&context, context.uat_global_root_pa, SPTM_FRAME_XNU_IOMMU, 0, 0);
-    sptm_boot_set_frame(&context, context.uat_global_state_pa, SPTM_FRAME_XNU_IOMMU, 0, 0);
+    sptm_boot_set_frame(&context, context.uat_global_root_pa, sptm.ft.xnu_iommu, 0, 0);
+    sptm_boot_set_frame(&context, context.uat_global_state_pa, sptm.ft.xnu_iommu, 0, 0);
     for (u32 index = 0; index < sptm_boot.page_count; index++) {
         const struct sptm_boot_pt_page *page = &sptm_boot.pages[index];
-        u8 type = page->pa == context.ttbr1_pa   ? SPTM_FRAME_KERNEL_ROOT
-                  : page->pa == context.ttbr0_pa ? SPTM_FRAME_USER_ROOT
-                                                 : SPTM_FRAME_PAGE_TABLE;
+        u8 type = page->pa == context.ttbr1_pa   ? sptm.ft.kernel_root
+                  : page->pa == context.ttbr0_pa ? sptm.ft.user_root
+                                                 : sptm.ft.page_table;
         sptm_boot_set_frame(&context, page->pa, type, page->level, sptm_boot_valid_count(page->pa));
     }
 
-    // libsptm interprets kind 2 as a table body and kind 5 as a data body.
     for (u32 type = 0; type < 256; type++)
-        ((u8 *)frame_params_pa)[type * SPTM_FRAME_PARAM_SIZE + 1] =
-            sptm_is_table_type(type) ? 2 : 5;
+        ((u8 *)frame_params_pa)[type * SPTM_FRAME_PARAM_SIZE + 1] = sptm_frame_kind(type);
     // Recover stripped pt-attr globals from stable anchors, in XNU's ABI order:
     // 16K, 4K, 16K kernel, then 16K, 16K-36b, and 4K stage 2.
     u64 *pt_attrs = (void *)pt_attrs_pa;
