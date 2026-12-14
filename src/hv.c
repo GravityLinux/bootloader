@@ -146,6 +146,9 @@ void hv_init(void)
     if (!cpu_features->apple_sysregs_unlocked)
         hcr |= HCR_TIDCP;
 
+    if (FIELD_GET(GENMASK(11, 8), mrs(ID_AA64PFR1_EL1)) >= 2)
+        hcr |= HCR_ATA | HCR_DCT;
+
     hv_write_hcr(hcr);
     hv_config_sme(true);
 
