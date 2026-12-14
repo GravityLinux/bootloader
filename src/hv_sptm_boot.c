@@ -3,22 +3,28 @@
 #include "hv_sptm_internal.h"
 
 #include "adt.h"
+#include "soc.h"
 #include "xnuboot.h"
 
 // Headroom for fixed boot objects and ADT-derived platform configuration.
-#define SPTM_AUX_FIXED_SIZE        (64 * SZ_1M)
+#define SPTM_AUX_FIXED_SIZE        (96 * SZ_1M)
 #define SPTM_CPU_STACK_WINDOW_SIZE SZ_1M
-// TXM indexes a compile-time channel array (16 slots on T6041), even when
-// fewer CPU IDs are present in the ADT. Back every supported slot.
-#define SPTM_TXM_BOOT_CHANNELS MAX_CPUS
-#define SPTM_BOOTSTRAP_SIZE        0x340
+// TXM indexes a compile-time channel array (16 slots on T6041, 36 on T6050),
+// even when fewer CPU IDs are present in the ADT. Back every supported slot.
+#define SPTM_TXM_BOOT_CHANNELS     64
+#define SPTM_BOOTSTRAP_SIZE_26     0x340
+#define SPTM_BOOTSTRAP_SIZE_27     0x368
 #define SPTM_FRAME_ENTRY_SIZE      16
 #define SPTM_FRAME_PARAM_SIZE      0x90
 #define SPTM_VM_MAX_KERNEL_ADDRESS 0xfffffecfffffffffULL
 
-#define SPTM_TCR_BOOT   0x10800336511a511ULL
-#define SPTM_MAIR_BOOT  0x0c0d00ff01a040ffULL
-#define SPTM_SCTLR_BOOT 0x100010103414593dULL
+#define SPTM_TCR_BOOT_26   0x010800336511a511ULL
+#define SPTM_MAIR_BOOT_26  0x0c0d00ff01a040ffULL
+#define SPTM_SCTLR_BOOT_26 0x100010103414593dULL
+
+#define SPTM_TCR_BOOT_27   0x310800736511a511ULL
+#define SPTM_MAIR_BOOT_27  0x0c0d00f001a040ffULL
+#define SPTM_SCTLR_BOOT_27 0x10001c103414593dULL
 
 #define SPTM_LEAF_CODE       0x603
 #define SPTM_LEAF_DATA       0x60000000000703ULL
@@ -101,6 +107,8 @@ struct sptm_boot_papt {
 
 struct sptm_boot_context {
     struct sptm_allocator allocator;
+    u64 dram_base;
+    u64 dram_size;
     u64 managed_start;
     u64 managed_end;
     u64 physmap_base;
@@ -111,6 +119,7 @@ struct sptm_boot_context {
     u64 kernel_entry;
     u64 ttbr0_pa;
     u64 ttbr1_pa;
+    u64 empty_ttbr0_pa;
     u64 bootstrap_pa;
     u64 panic_state_pa;
     u64 scratch_pa;
@@ -119,6 +128,9 @@ struct sptm_boot_context {
     u64 uat_global_root_pa;
     u64 uat_l2_pa;
     u64 uat_l2_va;
+    u64 sapt_pa;
+    u64 sapt_size;
+    u64 sapt_va;
     u64 txm_info_va;
     u8 *frame_table;
     u8 *frame_priority;
@@ -173,13 +185,22 @@ static bool sptm_boot_adt_bool(int node, const char *name, bool fallback)
     return result != 0;
 }
 
-static void sptm_boot_adt_region(int node, const char *name, u64 *address, u64 *size)
+static bool sptm_boot_adt_region_opt(int node, const char *name, u64 *address, u64 *size)
 {
     u64 region[2];
     if (ADT_GETPROP_ARRAY(adt, node, name, region) < 0)
-        panic("SPTM: memory map has no %s region\n", name);
+        return false;
+    if (region[0] == UINT64_MAX && region[1] == UINT64_MAX)
+        return false;
     *address = region[0];
     *size = region[1];
+    return true;
+}
+
+static void sptm_boot_adt_region(int node, const char *name, u64 *address, u64 *size)
+{
+    if (!sptm_boot_adt_region_opt(node, name, address, size))
+        panic("SPTM: memory map has no %s region\n", name);
 }
 
 static u64 sptm_boot_property(const int *nodes, size_t count, const char *name, u64 fallback)
@@ -278,13 +299,24 @@ static u16 sptm_boot_valid_count(u64 table)
 static void sptm_boot_set_frame(struct sptm_boot_context *context, u64 pa, u8 type, u8 level,
                                 u16 valid)
 {
+    if (pa < context->managed_start || pa >= context->managed_end)
+        return;
     u8 *entry = context->frame_table +
                 ((pa - context->managed_start) >> SPTM_PAGE_SHIFT) * SPTM_FRAME_ENTRY_SIZE;
+    memset(entry, 0, SPTM_FRAME_ENTRY_SIZE);
     entry[2] = type;
     if (sptm_is_table_type(type)) {
         entry[4] = level;
         write16((u64)entry + 8, valid);
     }
+}
+
+static void sptm_boot_set_frame_range(struct sptm_boot_context *context, u64 start, u64 end,
+                                      u8 type)
+{
+    for (u64 pa = ALIGN_DOWN(start, SPTM_PAGE_SIZE); pa < ALIGN_UP(end, SPTM_PAGE_SIZE);
+         pa += SPTM_PAGE_SIZE)
+        sptm_boot_set_frame(context, pa, type, 0, 0);
 }
 
 static void sptm_boot_macho_info(struct sptm_boot_context *context)
@@ -374,9 +406,14 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     memset(&sptm_boot, 0, sizeof(sptm_boot));
     memset(&sptm, 0, sizeof(sptm));
     spin_init(&sptm.service_lock);
-    sptm.abi_27 =
-        !(chip_id == T8132 || chip_id == T6040 || chip_id == T6041 || chip_id == T8140);
-    sptm_init_frame_types(sptm.abi_27);
+
+    /* Pin M4 family and A18 Pro to macOS 26.6.2 ABI; everything else uses 27.3. */
+    bool abi_27 =
+        chip_id != T8132 && chip_id != T6040 && chip_id != T6041 && chip_id != T8140;
+    sptm.abi_27 = abi_27;
+    sptm_init_frame_types(abi_27);
+    printf("HV: SPTM init for chip 0x%x (ABI=%s)\n", chip_id, abi_27 ? "27.3" : "26.6.2");
+
     void *firmware_adt = adt;
     adt = (void *)guest_adt;
 
@@ -391,9 +428,22 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     context.managed_end = bootargs->phys_base + bootargs->mem_size;
     context.physmap_base = bootargs->virt_base;
     context.physmap_end = bootargs->virt_base + bootargs->mem_size;
+    context.dram_base = ALIGN_DOWN(context.managed_start, BIT(30));
+    context.dram_size = mem_size_actual ? mem_size_actual : bootargs->mem_size;
     assert(context.managed_end > context.managed_start);
     assert(context.physmap_end > context.physmap_base);
     sptm_boot_macho_info(&context);
+
+    /* Discover SAPT table if present (for 27.3 libsptm_state v12). */
+    int sapt_node = adt_path_offset(adt, "/arm-io/sapt");
+    if (abi_27 && sapt_node >= 0) {
+        u64 sapt_addr = sptm_adt_integer(sapt_node, "table-address", 0);
+        u64 sapt_entries = sptm_adt_integer(sapt_node, "n-entries", 0);
+        if (sapt_addr && sapt_entries) {
+            context.sapt_pa = sapt_addr;
+            context.sapt_size = ALIGN_UP((sapt_entries + 3) / 4, SPTM_PAGE_SIZE);
+        }
+    }
 
     u64 trustcache_pa, trustcache_size;
     sptm_boot_adt_region(memory_map, "TrustCache", &trustcache_pa, &trustcache_size);
@@ -413,15 +463,17 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     u64 dynamic_budget = (2 + memory_segments * 10) * SZ_1M;
     u64 dynamic_l3_end = ALIGN_UP(dynamic_l3_start + dynamic_budget + 64 * SZ_1M, 8 * SZ_1M);
     context.uat_l2_va = ALIGN_UP(dynamic_l3_end, SZ_32M);
+    context.sapt_va = context.uat_l2_va + SPTM_PAGE_SIZE;
     u64 high_l3_end = SPTM_VM_MAX_KERNEL_ADDRESS + 1;
 
     // Two roots, then the tables for every mapping/preallocation below.
-    sptm_boot.page_capacity = 2 + sptm_boot_range_tables(0, SPTM_PAGE_SIZE) +
+    sptm_boot.page_capacity = 3 + sptm_boot_range_tables(0, SPTM_PAGE_SIZE) +
         sptm_boot_range_tables(context.kernel_vmin, ALIGN_UP(context.kernel_vmax, SPTM_PAGE_SIZE)) +
         sptm_boot_range_tables(context.physmap_base, context.physmap_end) +
         sptm_boot_range_tables(extradata_va, extradata_va + extradata_size) +
         sptm_boot_range_tables(dynamic_l3_start, ALIGN_UP(dynamic_l3_end, SZ_32M)) +
-        sptm_boot_range_tables(context.uat_l2_va, context.uat_l2_va + SPTM_PAGE_SIZE) +
+        sptm_boot_range_tables(context.uat_l2_va,
+                               context.sapt_va + max(context.sapt_size, (u64)SPTM_PAGE_SIZE)) +
         sptm_boot_range_tables(high_l3_end - SZ_32M, high_l3_end);
     size_t managed_pages = (context.managed_end - context.managed_start) / SPTM_PAGE_SIZE;
     size_t frame_table_size = managed_pages * SPTM_FRAME_ENTRY_SIZE;
@@ -462,19 +514,44 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     bool uat_tlbi_at_retype = sptm_boot_bool_property(uat_nodes, ARRAY_SIZE(uat_nodes),
                                                       "issue-gmmu-tlbis-at-retype", false);
 
-    context.bootstrap_pa = sptm_boot_alloc(&context, SPTM_BOOTSTRAP_SIZE, 16);
+    size_t bootstrap_size = abi_27 ? SPTM_BOOTSTRAP_SIZE_27 : SPTM_BOOTSTRAP_SIZE_26;
+    context.bootstrap_pa = sptm_boot_alloc(&context, bootstrap_size, 16);
     u64 debug_header_pa = sptm_boot_alloc(&context, 0x100, 16);
     context.panic_state_pa = sptm_boot_alloc_page(&context);
     u64 papt_count_pa = sptm_boot_alloc(&context, sizeof(u32), 4);
-    u64 papt_ranges_pa = sptm_boot_alloc(&context, 3 * sizeof(struct sptm_boot_papt), 8);
+    u64 papt_ranges_pa = sptm_boot_alloc(&context, 4 * sizeof(struct sptm_boot_papt), 8);
     u64 trace_buffer_pa = sptm_boot_alloc_page(&context);
     u64 dispatch_states_pa = sptm_boot_alloc_page(&context);
     u64 saved_states_pa = sptm_boot_alloc_page(&context);
     u64 event_counters_pa = sptm_boot_alloc_page(&context);
+    u64 version_str_pa = sptm_boot_alloc(&context, 64, 8);
+    memcpy((void *)version_str_pa, "m1n1-sptm-27.3", sizeof("m1n1-sptm-27.3"));
+    u64 hiber_meta_pa = sptm_boot_alloc(&context, 256, 16);
+
+    if (abi_27) {
+        /* Per-CPU pointer arrays for dispatch_states, saved_states, event_counters. */
+        u64 percpu_dispatch_bufs =
+            sptm_boot_alloc(&context, cpu_count * 64, 64);
+        u64 percpu_saved_bufs =
+            sptm_boot_alloc(&context, cpu_count * SPTM_PAGE_SIZE, SPTM_PAGE_SIZE);
+        u64 percpu_event_bufs =
+            sptm_boot_alloc(&context, cpu_count * SPTM_PAGE_SIZE, SPTM_PAGE_SIZE);
+        for (u32 index = 0; index < cpu_count; index++) {
+            u64 d = percpu_dispatch_bufs + index * 64;
+            write32(d, 5);
+            write64(dispatch_states_pa + index * sizeof(u64), sptm_boot_va(&context, d));
+            write64(saved_states_pa + index * sizeof(u64),
+                    sptm_boot_va(&context, percpu_saved_bufs + index * SPTM_PAGE_SIZE));
+            write64(event_counters_pa + index * sizeof(u64),
+                    sptm_boot_va(&context, percpu_event_bufs + index * SPTM_PAGE_SIZE));
+        }
+    }
+
     context.scratch_pa = sptm_boot_alloc(&context, cpu_count * SPTM_PAGE_SIZE, SPTM_PAGE_SIZE);
     u64 txm_stack_array_pa = sptm_boot_alloc(&context, SPTM_TXM_BOOT_CHANNELS * sizeof(u64), 8);
-    u64 txm_stacks_pa = sptm_boot_alloc(&context, SPTM_TXM_BOOT_CHANNELS * SPTM_PAGE_SIZE, SPTM_PAGE_SIZE);
-    u64 txm_info_pa = sptm_boot_alloc_page(&context);
+    u64 txm_stacks_pa =
+        sptm_boot_alloc(&context, SPTM_TXM_BOOT_CHANNELS * SPTM_PAGE_SIZE, SPTM_PAGE_SIZE);
+    u64 txm_info_pa = sptm_boot_alloc(&context, 2 * SPTM_PAGE_SIZE, SPTM_PAGE_SIZE);
     context.txm_info_va = sptm_boot_va(&context, txm_info_pa);
     context.uat_global_state_pa = sptm_boot_alloc_page(&context);
     context.uat_global_root_pa = sptm_boot_alloc_page(&context);
@@ -507,6 +584,7 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
 
     context.ttbr1_pa = sptm_boot_alloc_table(&context, 1);
     context.ttbr0_pa = sptm_boot_alloc_table(&context, 1);
+    context.empty_ttbr0_pa = sptm_boot_alloc_table(&context, 1);
     // Locked platforms need Outer-shareable aliases for cross-cluster stability.
     u64 data_leaf =
         !cpu_features->apple_sysregs_unlocked ? SPTM_LEAF_DATA_OUTER : SPTM_LEAF_DATA;
@@ -531,6 +609,10 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     // Keep the firmware-owned selector-9 page outside the physmap and empty-table range.
     sptm_boot_map_page(&context, context.ttbr1_pa, context.uat_l2_va, context.uat_l2_pa,
                        SPTM_LEAF_DATA_NC);
+    if (context.sapt_pa && context.sapt_size) {
+        sptm_boot_map_range(&context, context.ttbr1_pa, context.sapt_va, context.sapt_pa,
+                            context.sapt_size, data_leaf);
+    }
     // The topmost L3 backs early debug data and per-CPU copy windows.
     sptm_boot_preallocate_l3(&context, context.ttbr1_pa, high_l3_end - SZ_32M, high_l3_end);
 
@@ -540,38 +622,77 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     context.frame_priority =
         sptm_alloc_zero(&context.allocator, managed_pages, SPTM_CACHE_LINE_SIZE);
     sptm_boot_type_kernel_frames(&context);
+
+    /* Initialize MTE tag storage for macOS 27+. */
+    if (abi_27) {
+        u64 tag_reg = 0;
+        __asm__ volatile("mrs %0, S3_0_C11_C9_0" : "=r"(tag_reg));
+        u64 tag_start = tag_reg & 0x3fffff00000ULL;
+        u32 n_tag = context.dram_size >> 19;
+        u64 tag_bytes = (u64)n_tag * SPTM_PAGE_SIZE;
+        if (tag_start && n_tag) {
+            sptm.tag_storage_start = tag_start;
+            sptm.tag_storage_end = tag_start + tag_bytes;
+            sptm.n_tag_storage_frames = n_tag;
+            printf("HV: SPTM MTE tag storage: [0x%lx..0x%lx) (%u frames)\n",
+                   tag_start, tag_start + tag_bytes, n_tag);
+            memset((void *)tag_start, 0xff, tag_bytes);
+            dc_civac_range((void *)tag_start, tag_bytes);
+            sysop("dsb sy");
+            sptm_boot_set_frame_range(&context, tag_start, tag_start + tag_bytes,
+                                      sptm.ft.tag_storage);
+        }
+    }
+
     // INIT_STATE never sees these objects.
     sptm_boot_set_frame(&context, context.uat_global_root_pa, sptm.ft.xnu_iommu, 0, 0);
     sptm_boot_set_frame(&context, context.uat_global_state_pa, sptm.ft.xnu_iommu, 0, 0);
     for (u32 index = 0; index < sptm_boot.page_count; index++) {
         const struct sptm_boot_pt_page *page = &sptm_boot.pages[index];
-        u8 type = page->pa == context.ttbr1_pa   ? sptm.ft.kernel_root
-                  : page->pa == context.ttbr0_pa ? sptm.ft.user_root
-                                                 : sptm.ft.page_table;
+        u8 type = page->pa == context.ttbr1_pa       ? sptm.ft.kernel_root
+                  : (page->pa == context.ttbr0_pa || page->pa == context.empty_ttbr0_pa)
+                                                     ? sptm.ft.user_root
+                                                     : sptm.ft.page_table;
         sptm_boot_set_frame(&context, page->pa, type, page->level, sptm_boot_valid_count(page->pa));
     }
 
-    for (u32 type = 0; type < 256; type++)
-        ((u8 *)frame_params_pa)[type * SPTM_FRAME_PARAM_SIZE + 1] = sptm_frame_kind(type);
+    for (u32 type = 0; type < 256; type++) {
+        if (abi_27) {
+            u8 kind = sptm_frame_kind(type);
+            ((u8 *)frame_params_pa)[type * SPTM_FRAME_PARAM_SIZE + 1] = kind;
+            if (kind == 3)
+                write16(frame_params_pa + type * SPTM_FRAME_PARAM_SIZE + 4, 1);
+        } else {
+            // libsptm 26.6.2 interprets kind 2 as a table body and kind 5 as a data body.
+            ((u8 *)frame_params_pa)[type * SPTM_FRAME_PARAM_SIZE + 1] =
+                sptm_is_table_type(type) ? 2 : 5;
+        }
+    }
+
     // Recover stripped pt-attr globals from stable anchors, in XNU's ABI order:
     // 16K, 4K, 16K kernel, then 16K, 16K-36b, and 4K stage 2.
     u64 *pt_attrs = (void *)pt_attrs_pa;
     pt_attrs[0] = cons_ops + 0x338;
     pt_attrs[1] = cons_ops + 0x248;
     pt_attrs[2] = cons_ops + 0x2c0;
-    pt_attrs[3] = page_shift_const - 0xd18;
-    pt_attrs[4] = page_shift_const - 0xca0;
-    pt_attrs[5] = page_shift_const - 0xc28;
+    pt_attrs[3] = page_shift_const - (abi_27 ? 0xd98 : 0xd18);
+    pt_attrs[4] = page_shift_const - (abi_27 ? 0xd20 : 0xca0);
+    pt_attrs[5] = page_shift_const - (abi_27 ? 0xca8 : 0xc28);
 
     // Put specific aliases before the catch-all physmap so overlaps resolve to them.
     struct sptm_boot_papt *papt = (void *)papt_ranges_pa;
-    papt[0] =
+    u32 papt_count = 0;
+    papt[papt_count++] =
         (struct sptm_boot_papt){extradata_pa, extradata_va, extradata_size / SPTM_PAGE_SIZE, 0};
-    papt[1] = (struct sptm_boot_papt){context.uat_l2_pa, context.uat_l2_va, 1, 0};
-    papt[2] =
+    papt[papt_count++] = (struct sptm_boot_papt){context.uat_l2_pa, context.uat_l2_va, 1, 0};
+    if (context.sapt_pa && context.sapt_size) {
+        papt[papt_count++] = (struct sptm_boot_papt){context.sapt_pa, context.sapt_va,
+                                                     context.sapt_size / SPTM_PAGE_SIZE, 0};
+    }
+    papt[papt_count++] =
         (struct sptm_boot_papt){context.managed_start, context.physmap_base,
                                 (context.managed_end - context.managed_start) / SPTM_PAGE_SIZE, 0};
-    write32(papt_count_pa, 3);
+    write32(papt_count_pa, papt_count);
 
     // Cold boot dereferences all three image slots; reuse XNU without SPTM/TXM symbols.
     write32(debug_header_pa, 0x47424544);
@@ -590,6 +711,11 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     // TXM uses this zeroed policy page to disable monitor signing and enable developer mode.
     write64(txm_info_pa + 0x190, context.txm_info_va);
     write8(txm_info_pa + 0x318, 1);
+    if (abi_27) {
+        write64(txm_info_pa + 0x158, context.txm_info_va); /* CSConfiguration.systemPolicy (27.3) */
+        write8(txm_info_pa + 0x2d8, 1); /* codeSigningDisabled */
+        write8(txm_info_pa + 0x430, 1); /* address-space debug state */
+    }
 
     // This boot-created global UAT state never passes through INIT_STATE.
     write8(context.uat_global_state_pa, uat_mode == 0 ? 2 : 8);
@@ -602,7 +728,8 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
 
     // arm_init copies this one-shot cold-entry record before using its pointers.
     u8 *bootstrap = (void *)context.bootstrap_pa;
-    write64((u64)bootstrap + 0x00, sptm_boot_va(&context, context.scratch_pa));
+    write64((u64)bootstrap + 0x00,
+            abi_27 ? 0xd00f000000000000ULL : sptm_boot_va(&context, context.scratch_pa));
     write64((u64)bootstrap + 0x08, context.physmap_base);
     write64((u64)bootstrap + 0x10, context.physmap_end);
     write64((u64)bootstrap + 0x18, aux_end);
@@ -616,13 +743,15 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     write64((u64)bootstrap + 0x60, sptm_boot_va(&context, debug_header_pa));
     write32((u64)bootstrap + 0x68, sptm_adt_integer(defaults, "pmap-max-asids", 256));
     memcpy(bootstrap + 0x6c, "randseed", 8);
-    memcpy(bootstrap + 0x74, adt_getprop(adt, chosen, "random-seed", NULL), 256);
+    const void *rand_seed = adt_getprop(adt, chosen, "random-seed", NULL);
+    if (rand_seed)
+        memcpy(bootstrap + 0x74, rand_seed, 256);
     write64((u64)bootstrap + 0x178, 0x108);
     write64((u64)bootstrap + 0x198, sptm_boot_va(&context, context.panic_state_pa));
 
     // The nested libsptm state becomes XNU's persistent SPTM client state.
     u64 libsptm = (u64)bootstrap + 0x1a0;
-    write64(libsptm + 0x00, 10);
+    write64(libsptm + 0x00, abi_27 ? 12 : 10);
     write64(libsptm + 0x08, sptm_boot_va(&context, papt_count_pa));
     write64(libsptm + 0x10, sptm_boot_va(&context, papt_ranges_pa));
     write64(libsptm + 0x18, context.managed_start);
@@ -633,48 +762,76 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     write64(libsptm + 0x40, sptm_boot_va(&context, context.frame_table_pa));
     write64(libsptm + 0x48, sptm_boot_va(&context, frame_params_pa));
     write64(libsptm + 0x50, sptm_boot_va(&context, pt_attrs_pa));
+    if (abi_27 && sptm.tag_storage_start) {
+        write64(libsptm + 0x70, sptm.tag_storage_start);
+        write64(libsptm + 0x78, sptm.tag_storage_end);
+    }
     write64(libsptm + 0x80, sptm_boot_va(&context, context.panic_state_pa + 8));
     write64(libsptm + 0x88, sptm_boot_va(&context, trace_buffer_pa));
     write64(libsptm + 0x90, sptm_boot_va(&context, dispatch_states_pa));
     write64(libsptm + 0x98, cpu_count);
     write64(libsptm + 0xa0, sptm_boot_va(&context, saved_states_pa));
-    write64(libsptm + 0xa8, 8);
+    write64(libsptm + 0xa8, abi_27 ? 0x89 : 0x8);
     // Early boot and persistent libsptm state each need their own I/O-range copy.
     write64(libsptm + 0xc0, sptm_boot_va(&context, (u64)io_ranges));
     write64(libsptm + 0xc8, io_range_count);
     write64(libsptm + 0xd0, sptm_boot_va(&context, context.panic_state_pa + 12));
     write64(libsptm + 0xd8, sptm_boot_va(&context, event_counters_pa));
-    // With no AuxKC, XNU still needs this value to derive the kernelcache bounds.
-    write64((u64)bootstrap + 0x2e8, context.kernel_vmax);
-    write64((u64)bootstrap + 0x318, sptm_boot_va(&context, (u64)io_ranges));
-    write32((u64)bootstrap + 0x320, io_range_count);
-    write64((u64)bootstrap + 0x328, sptm_boot_va(&context, (u64)io_filters));
-    write32((u64)bootstrap + 0x330, io_filter_count);
-    write64((u64)bootstrap + 0x338, 0x10);
+    if (abi_27) {
+        write64(libsptm + 0xe0, context.dram_base);
+        write64(libsptm + 0xe8, context.dram_base + context.dram_size);
+        write64(libsptm + 0xf0, context.sapt_pa ? context.sapt_va : 0);
+        write64(libsptm + 0xf8, sptm_boot_va(&context, version_str_pa));
+
+        write32((u64)bootstrap + 0x2d8, sptm.n_tag_storage_frames);
+        write64((u64)bootstrap + 0x2e0, sptm.tag_storage_start);
+        write64((u64)bootstrap + 0x2f8, context.kernel_vmax);
+        write64((u64)bootstrap + 0x330, sptm_boot_va(&context, hiber_meta_pa));
+        write64((u64)bootstrap + 0x340, sptm_boot_va(&context, (u64)io_ranges));
+        write32((u64)bootstrap + 0x348, io_range_count);
+        write64((u64)bootstrap + 0x350, sptm_boot_va(&context, (u64)io_filters));
+        write32((u64)bootstrap + 0x358, io_filter_count);
+        write64((u64)bootstrap + 0x360, 0x10);
+    } else {
+        // With no AuxKC, XNU still needs this value to derive the kernelcache bounds.
+        write64((u64)bootstrap + 0x2e8, context.kernel_vmax);
+        write64((u64)bootstrap + 0x318, sptm_boot_va(&context, (u64)io_ranges));
+        write32((u64)bootstrap + 0x320, io_range_count);
+        write64((u64)bootstrap + 0x328, sptm_boot_va(&context, (u64)io_filters));
+        write32((u64)bootstrap + 0x330, io_filter_count);
+        write64((u64)bootstrap + 0x338, 0x10);
+    }
 
     // Start with no panicking CPU/domain and the cold-boot dispatch states XNU expects.
     write16(context.panic_state_pa + 8, 0xffff);
     write32(context.panic_state_pa + 12, 0xff);
-    write32(dispatch_states_pa + 0xa30, 5);
-    write32(dispatch_states_pa + 0xa60, 5);
+    if (!abi_27) {
+        write32(dispatch_states_pa + 0xa30, 5);
+        write32(dispatch_states_pa + 0xa60, 5);
+    }
 
     msr(TTBR0_EL12, context.ttbr0_pa);
     msr(TTBR1_EL12, context.ttbr1_pa);
-    msr(TCR_EL12, SPTM_TCR_BOOT);
-    msr(MAIR_EL12, SPTM_MAIR_BOOT);
+    msr(TCR_EL12, abi_27 ? SPTM_TCR_BOOT_27 : SPTM_TCR_BOOT_26);
+    msr(MAIR_EL12, abi_27 ? SPTM_MAIR_BOOT_27 : SPTM_MAIR_BOOT_26);
     msr(AMAIR_EL12, 0);
     msr(CONTEXTIDR_EL12, 0);
     msr(VBAR_EL12, 0);
-    msr(SCTLR_EL12, SPTM_SCTLR_BOOT);
+    msr(SCTLR_EL12, abi_27 ? SPTM_SCTLR_BOOT_27 : SPTM_SCTLR_BOOT_26);
 
+    sptm.dram_base = context.dram_base;
+    sptm.dram_size = context.dram_size;
     sptm.managed_start = context.managed_start;
     sptm.managed_end = context.managed_end;
     sptm.physmap_base = context.physmap_base;
     sptm.physmap_end = context.physmap_end;
     sptm.scratch_pa = context.scratch_pa;
     sptm.kernel_root = context.ttbr1_pa;
+    sptm.empty_ttbr0_pa = context.empty_ttbr0_pa;
     sptm.max_cpus = cpu_count;
     sptm.frame_table_pa = context.frame_table_pa;
+    sptm.bootstrap_pa = context.bootstrap_pa;
+    sptm.bootargs_pa = bootargs_pa;
     sptm.panic_state_pa = context.panic_state_pa;
     sptm.txm_info_va = context.txm_info_va;
     sptm.enabled = true;
@@ -703,6 +860,7 @@ void sptm_boot_prepare_start(void **entry, u64 regs[4], bool secondary)
 {
     if (!sptm_boot.ready)
         return;
+
     *entry = (void *)sptm_boot.entry;
     regs[0] = secondary;
     regs[1] = sptm_boot.bootargs_va;

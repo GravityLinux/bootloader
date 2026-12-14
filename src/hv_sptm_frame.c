@@ -145,6 +145,16 @@ u8 *sptm_frame_entry(u64 pa)
     return (u8 *)(sptm.frame_table_pa + index * 16);
 }
 
+u8 *sptm_tag_storage_entry(u64 data_pa)
+{
+    if (!sptm.tag_storage_start || data_pa < sptm.dram_base)
+        return NULL;
+    u64 tag_pa = sptm.tag_storage_start + (((data_pa - sptm.dram_base) >> 19) << SPTM_PAGE_SHIFT);
+    if (tag_pa < sptm.tag_storage_start || tag_pa >= sptm.tag_storage_end)
+        return NULL;
+    return sptm_frame_entry(tag_pa);
+}
+
 // XNU reads a page table's valid-entry count to decide when the table is empty.
 void sptm_adjust_table_valid(u64 slot, int delta)
 {

@@ -199,17 +199,143 @@ static bool sptm_dart_set_stream(struct exc_info *ctx, struct sptm_dart *dart, b
     return true;
 }
 
-bool sptm_handle_dart(struct exc_info *ctx, u32 endpoint)
+static bool sptm_dart_clear_interrupt_status(struct exc_info *ctx, struct sptm_dart *dart)
 {
-    // The remaining endpoints, including error clearing, are no-ops.
-    if (endpoint > 8) {
-        ctx->regs[0] = SPTM_STATUS_SUCCESS;
+    u32 inst = ctx->regs[1];
+    u32 bits = ctx->regs[2] & 0x777;
+    if (dart->powered && bits && inst < dart->instance_count) {
+        u16 status_off = dart->interrupt_status_offset ? dart->interrupt_status_offset : 0x164;
+        write32(dart->instances[inst] + status_off, bits);
+        sysop("dsb sy");
+    }
+    ctx->regs[0] = SPTM_STATUS_SUCCESS;
+    return true;
+}
+
+static bool sptm_dart_read_tlb_entry(struct exc_info *ctx, struct sptm_dart *dart)
+{
+    u32 inst = ctx->regs[1];
+    if (!dart->powered || inst >= dart->instance_count) {
+        ctx->regs[0] = 0;
+        ctx->regs[1] = 0;
         return true;
     }
 
+    u64 base = dart->instances[inst];
+    u32 idx = ((ctx->regs[2] & 0x3fff) << 8) | ((ctx->regs[3] & 0xf) << 4) | (ctx->regs[4] & 0x7);
+    write32(base + 0x84, idx);
+    sysop("dsb sy");
+    write32(base + DART_TLB_OP, 0x200);
+    for (size_t retry = 0; read32(base + DART_TLB_OP) & DART_TLB_BUSY; retry++) {
+        if (retry == 10000) {
+            printf("HV: SPTM DART %u TLB read timed out at 0x%lx\n", dart->id, base);
+            return false;
+        }
+    }
+    sysop("dsb sy");
+
+    ctx->regs[0] = dart->major <= 1 ? read32(base + 0x88) : read64(base + 0x88);
+    ctx->regs[1] = read64(base + 0x90);
+    return true;
+}
+
+static bool sptm_dart_set_legacy_smmu(struct exc_info *ctx, struct sptm_dart *dart)
+{
+    u32 inst = ctx->regs[1];
+    u32 selector = ctx->regs[2];
+    if (dart->powered && inst < dart->smmu_count) {
+        write32(dart->smmu_instances[inst] + 0x80, selector);
+        sysop("dsb sy");
+    }
+    ctx->regs[0] = SPTM_STATUS_SUCCESS;
+    return true;
+}
+
+static bool sptm_dart_set_smmu_stt(struct exc_info *ctx, struct sptm_dart *dart)
+{
+    u32 stt_index = ctx->regs[1] & 0xffff;
+    if (dart->powered) {
+        sysop("dsb sy");
+        for (size_t index = 0; index < dart->smmu_count; index++) {
+            u64 base = dart->smmu_instances[index];
+            write32(base + 0x80, stt_index);
+            size_t retry = 0;
+            while (read32(base + 0x80) & BIT(31)) {
+                if (++retry == 100000) {
+                    printf("HV: SPTM DART %u SMMU STT 0x%x timed out at 0x%lx\n", dart->id,
+                           stt_index, base);
+                    return false;
+                }
+            }
+        }
+        sysop("dsb sy");
+    }
+    ctx->regs[0] = SPTM_STATUS_SUCCESS;
+    return true;
+}
+
+static bool sptm_dart_zero_tlimits(struct exc_info *ctx, struct sptm_dart *dart)
+{
+    if (dart->powered) {
+        for (size_t index = 0; index < dart->instance_count; index++) {
+            u64 base = dart->instances[index];
+            write32(base + DART_TEQRESERVE, 0);
+            write32(base + DART_TLIMIT, 0);
+        }
+        sysop("dsb sy");
+    }
+    ctx->regs[0] = SPTM_STATUS_SUCCESS;
+    return true;
+}
+
+static bool sptm_dart_clear_selected_exceptions(struct exc_info *ctx, struct sptm_dart *dart)
+{
+    u64 desc_pa = sptm_pointer_pa(ctx->regs[1]);
+    u32 inst = read32(desc_pa);
+    if (dart->powered && dart->sid_exceptions && inst < dart->instance_count) {
+        u64 base = dart->instances[inst];
+        u32 words = min((u32)dart->sid_words, 8u);
+        for (u32 i = 0; i < words; i++) {
+            u32 mask = read32(desc_pa + 4 + i * sizeof(u32));
+            if (mask)
+                write32(base + DART_SID_EXCEPTIONS + i * sizeof(u32), mask);
+        }
+        sysop("dsb sy");
+        if (words)
+            (void)read32(base + DART_SID_EXCEPTIONS + (words - 1) * sizeof(u32));
+    }
+    ctx->regs[0] = SPTM_STATUS_SUCCESS;
+    return true;
+}
+
+static bool sptm_dart_disable_all_interrupts(struct exc_info *ctx, struct sptm_dart *dart)
+{
+    if (dart->powered) {
+        u16 status_off = dart->interrupt_status_offset ? dart->interrupt_status_offset : 0x164;
+        u16 enable_off = dart->interrupt_enable_offset ? dart->interrupt_enable_offset : 0x160;
+        for (size_t index = 0; index < dart->instance_count; index++) {
+            u64 base = dart->instances[index];
+            write32(base + status_off, UINT32_MAX);
+            sysop("dsb sy");
+            write32(base + enable_off, 0);
+            sysop("dsb sy");
+            (void)read32(base + status_off);
+        }
+    }
+    ctx->regs[0] = SPTM_STATUS_SUCCESS;
+    return true;
+}
+
+bool sptm_handle_dart(struct exc_info *ctx, u32 endpoint)
+{
     struct sptm_dart *dart = sptm_find_dart(ctx->regs[0]);
-    if (!dart)
+    if (!dart) {
+        if (endpoint > 8) {
+            ctx->regs[0] = SPTM_STATUS_SUCCESS;
+            return true;
+        }
         return false;
+    }
 
     bool handled;
     spin_lock(&sptm.service_lock);
@@ -238,8 +364,41 @@ bool sptm_handle_dart(struct exc_info *ctx, u32 endpoint)
         case 7: /* DISABLE_TRANSLATION */
             handled = sptm_dart_set_stream(ctx, dart, false);
             break;
-        default: /* ENABLE_TRANSLATION */
+        case 8: /* ENABLE_TRANSLATION */
             handled = sptm_dart_set_stream(ctx, dart, true);
+            break;
+        case 9: /* CLEAR_LEGACY_ERROR */
+            ctx->regs[0] = SPTM_STATUS_SUCCESS;
+            handled = true;
+            break;
+        case 10: /* CLEAR_INTERRUPT_STATUS */
+            handled = sptm_dart_clear_interrupt_status(ctx, dart);
+            break;
+        case 11: /* CLEAR_ALL_ERRORS */
+            handled = !dart->powered || sptm_dart_clear_errors(dart);
+            ctx->regs[0] = SPTM_STATUS_SUCCESS;
+            break;
+        case 12: /* READ_TLB_ENTRY */
+            handled = sptm_dart_read_tlb_entry(ctx, dart);
+            break;
+        case 13: /* SET_LEGACY_SMMU_SELECTOR */
+            handled = sptm_dart_set_legacy_smmu(ctx, dart);
+            break;
+        case 14: /* SET_SMMU_STT_INDEX */
+            handled = sptm_dart_set_smmu_stt(ctx, dart);
+            break;
+        case 15: /* ZERO_TRANSACTION_LIMITS */
+            handled = sptm_dart_zero_tlimits(ctx, dart);
+            break;
+        case 16: /* CLEAR_SELECTED_EXCEPTIONS */
+            handled = sptm_dart_clear_selected_exceptions(ctx, dart);
+            break;
+        case 18: /* DISABLE_ALL_INTERRUPTS */
+            handled = sptm_dart_disable_all_interrupts(ctx, dart);
+            break;
+        default:
+            ctx->regs[0] = SPTM_STATUS_SUCCESS;
+            handled = true;
             break;
     }
     spin_unlock(&sptm.service_lock);

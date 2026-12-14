@@ -54,7 +54,7 @@ static bool sptm_handle_dispatch(struct exc_info *ctx)
             spin_lock(&sptm.service_lock);
             handled = sptm_handle_xnu_bootstrap(ctx, endpoint);
             spin_unlock(&sptm.service_lock);
-        } else if (domain == 0 && table == 3 && endpoint <= 16) {
+        } else if (domain == 0 && table == 3 && endpoint <= 18) {
             handled = sptm_handle_dart(ctx, endpoint);
         } else if (domain == 0 && table == 4 && endpoint <= 3) {
             handled = sptm_handle_dart(ctx, endpoint);
@@ -62,12 +62,19 @@ static bool sptm_handle_dispatch(struct exc_info *ctx)
             handled = sptm_handle_sart(ctx, endpoint);
         } else if (domain == 0 && table == 6 && endpoint <= 8) {
             handled = sptm_handle_nvme(ctx, endpoint);
-        } else if (domain == 0 && table == 7 && endpoint <= 12) {
+        } else if (domain == 0 && table == 7 && endpoint <= 13) {
             handled = sptm_handle_uat(ctx, endpoint);
         } else if (domain == 0 && table == 9 && endpoint <= 12) {
             ctx->regs[0] = SPTM_STATUS_SUCCESS;
             handled = true;
         }
+    }
+
+    if (!handled) {
+        printf("HV: unhandled SPTM dispatch x16=0x%lx (domain=%u table=%u ep=%u) "
+               "x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx elr=0x%lx\n",
+               dispatch, domain, table, endpoint, ctx->regs[0], ctx->regs[1], ctx->regs[2],
+               ctx->regs[3], ctx->elr);
     }
 
     return handled;
