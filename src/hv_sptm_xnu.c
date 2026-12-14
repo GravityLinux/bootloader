@@ -45,10 +45,13 @@ static bool sptm_switch_root(struct exc_info *ctx)
     u8 type = surt ? sptm.ft.subpage : entry[2];
     u64 asid = surt ? surt->asid : read16((u64)entry + 10);
 
-    if (type == sptm.ft.kernel_root)
-        msr(TTBR1_EL12, root);
-    else
+    if (type == sptm.ft.kernel_root) {
+        // Install a dedicated pinned empty root in TTBR0 so freed user roots
+        // are never speculatively walked; leave the live TTBR1 untouched.
+        msr(TTBR0_EL12, sptm.empty_ttbr0_pa);
+    } else {
         msr(TTBR0_EL12, root | (asid << 48));
+    }
     sptm_publish_stage1();
     ctx->regs[0] = SPTM_STATUS_SUCCESS;
     return true;
@@ -60,7 +63,6 @@ bool sptm_handle_xnu_bootstrap(struct exc_info *ctx, u32 endpoint)
         case 0:  /* LOCKDOWN */
         case 12: /* CONFIGURE_ROOT */
         case 15: /* FIXUPS_COMPLETE */
-        case 18: /* REGISTER_EXC_RETURN */
         case 20: /* SLIDE_REGION */
         case 23: /* REG_WRITE */
         case 28: /* GUEST_EXIT */
@@ -73,7 +75,19 @@ bool sptm_handle_xnu_bootstrap(struct exc_info *ctx, u32 endpoint)
         case 39: /* SET_SHARED_REGION */
         case 48: /* PROGRAM_IRGKEY */
         case 49: /* REG_SNAPSHOT */
+        case 51: /* REMAP_REGION_RNX */
             ctx->regs[0] = SPTM_STATUS_SUCCESS;
+            return true;
+        case 18: /* REGISTER_EXC_RETURN */
+            sptm.xnu_exc_return_va = ctx->regs[0];
+            ctx->regs[0] = SPTM_STATUS_SUCCESS;
+            return true;
+        case 35: /* TAG_PAPT_MULTIPAGE */
+            return sptm_tag_papt_multipage(ctx, true);
+        case 36: /* UNTAG_PAPT_MULTIPAGE */
+            return sptm_tag_papt_multipage(ctx, false);
+        case 50: /* OUTPUT_AREA */
+            ctx->regs[0] = sptm_physmap_va(sptm.scratch_pa + ctx->regs[0] * SPTM_PAGE_SIZE);
             return true;
         case 1: /* RETYPE */
             return sptm_retype_frame(ctx);

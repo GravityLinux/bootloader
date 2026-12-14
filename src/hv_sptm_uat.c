@@ -422,6 +422,10 @@ static bool sptm_uat_get_info(struct exc_info *ctx)
 
 bool sptm_handle_uat(struct exc_info *ctx, u32 endpoint)
 {
+    if (endpoint == 13) { /* REVOKE_SAPT_MULTIPAGE */
+        ctx->regs[0] = SPTM_STATUS_SUCCESS;
+        return true;
+    }
     static bool (*const handlers[])(struct exc_info *) = {
         sptm_uat_init_state,
         sptm_uat_destroy_state,

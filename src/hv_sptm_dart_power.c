@@ -8,7 +8,7 @@ static bool sptm_dart_live(u32 value)
     return value != DART_UNAVAILABLE && value != UINT32_MAX;
 }
 
-static bool sptm_dart_clear_errors(const struct sptm_dart *dart)
+bool sptm_dart_clear_errors(const struct sptm_dart *dart)
 {
     for (size_t index = 0; index < dart->instance_count; index++) {
         u64 base = dart->instances[index];
@@ -249,9 +249,12 @@ bool sptm_dart_init(struct exc_info *ctx, struct sptm_dart *dart)
 
     u8 major = (params_8 >> 8) & 0xff;
     u8 minor = params_8 & 0xff;
+    dart->major = major;
+    dart->minor = minor;
     dart->sid_exceptions = major > 2 || (major == 2 && minor >= 2);
     dart->sid_words = ((params_c & 0x1ff) + 31) / 32;
     dart->interrupt_status_offset = dart->sid_exceptions ? 0x164 : 0x160;
+    dart->interrupt_enable_offset = dart->sid_exceptions ? 0x160 : 0x164;
     ctx->regs[0] = SPTM_STATUS_SUCCESS;
     return true;
 }
@@ -333,6 +336,10 @@ bool sptm_dart_power(struct exc_info *ctx, struct sptm_dart *dart, bool power_up
         sptm_dart_restore_runtime_state(dart);
     } else {
         if (!dart->powered) {
+            ctx->regs[0] = SPTM_STATUS_SUCCESS;
+            return true;
+        }
+        if (dart->sk_clock_held) {
             ctx->regs[0] = SPTM_STATUS_SUCCESS;
             return true;
         }

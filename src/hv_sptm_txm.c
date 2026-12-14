@@ -21,7 +21,7 @@ bool sptm_handle_txm(struct exc_info *ctx, u32 endpoint)
             word_count = 3;
             break;
         case 2:
-            words[0] = sptm.txm_info_va;
+            words[0] = sptm.abi_27 ? sptm.txm_info_va + 0x1000 : sptm.txm_info_va;
             words[1] = sptm.txm_info_va + 0x318;
             words[5] = sptm.txm_info_va;
             word_count = 6;
@@ -47,8 +47,11 @@ bool sptm_handle_txm(struct exc_info *ctx, u32 endpoint)
             code = not_supported;
             break;
         case 12:
-        case 35:
             words[0] = 1;
+            word_count = 1;
+            break;
+        case 35:
+            words[0] = sptm.abi_27 ? sptm.txm_info_va + 0x400 : 1;
             word_count = 1;
             break;
         case 14:
@@ -82,6 +85,7 @@ bool sptm_handle_txm(struct exc_info *ctx, u32 endpoint)
         case 40:
         case 42:
         case 45:
+        case 52: /* Image4SetNonceDigest */
             break;
         case 46:
         case 47:

@@ -156,6 +156,66 @@ void sptm_publish_commpage_policy(void)
     sptm.commpage_policy_published = true;
 }
 
+bool sptm_set_papt_attr(u64 pa, u8 mair_idx, u8 sh, bool nc_host)
+{
+    if (!sptm_is_managed_range(pa, SPTM_PAGE_SIZE))
+        return false;
+
+    u64 slot = sptm_walk(sptm.kernel_root, sptm_physmap_va(pa), 3, NULL);
+    if (!slot)
+        return false;
+
+    u64 type_mask = (7ULL << 2) | (3ULL << 8);
+    u64 replacement = (read64(slot) & ~type_mask) | PTE_MAIR_IDX(mair_idx) | ((u64)sh << 8);
+    if (nc_host) {
+        write64(slot, 0);
+        sptm_flush_stage1_tlb();
+        u64 host_page = pa;
+        mmu_map_ram_pages_nc(&host_page, 1, true);
+        write64(slot, replacement);
+        sptm_publish_stage1();
+    } else {
+        write64(slot, replacement);
+    }
+    return true;
+}
+
+bool sptm_tag_papt_multipage(struct exc_info *ctx, bool tag)
+{
+    u64 array_pa = sptm_pointer_pa(ctx->regs[0]);
+    size_t count = ctx->regs[1];
+    u64 options = tag ? ctx->regs[2] : 0;
+    bool deferred = tag && (options & BIT(8));
+    u8 attr = tag ? 4 : 0;
+    u8 sh = !cpu_features->apple_sysregs_unlocked ? 2 : 3;
+
+    for (size_t index = 0; index < count; index++) {
+        u64 pa = read64(array_pa + index * sizeof(u64)) & ~SPTM_PAGE_MASK;
+        u8 *entry = sptm_frame_entry(pa);
+        if (!entry)
+            continue;
+
+        u8 *tag_entry = sptm_tag_storage_entry(pa);
+        bool was_tagged = (entry[4] & SPTM_FRAME_STATE_TAGGED) != 0;
+        if (tag && !was_tagged) {
+            entry[4] |= SPTM_FRAME_STATE_TAGGED;
+            if (tag_entry)
+                write32((u64)tag_entry + 4, read32((u64)tag_entry + 4) + 1);
+        } else if (!tag && was_tagged) {
+            entry[4] &= ~SPTM_FRAME_STATE_TAGGED;
+            if (tag_entry) {
+                u32 refs = read32((u64)tag_entry + 4);
+                if (refs)
+                    write32((u64)tag_entry + 4, refs - 1);
+            }
+        }
+
+        sptm_set_papt_attr(pa, attr, sh, false);
+    }
+
+    return sptm_finish_update(ctx, count > 0, deferred);
+}
+
 bool sptm_retype_frame(struct exc_info *ctx)
 {
     u64 pa = ctx->regs[0] & ~SPTM_PAGE_MASK;
@@ -189,9 +249,12 @@ bool sptm_retype_frame(struct exc_info *ctx)
         mmu_map_ram_pages_nc(&host_page, 1, true);
     }
 
-    // A table's valid-entry count starts and ends at zero.
-    if (sptm_is_table_type(old_type) || sptm_is_table_type(new_type))
-        write16((u64)entry + 8, 0);
+    // Reset overloaded frame-body metadata on retype (preserving CPU-data state flags
+    // only across CPU-data <-> CPU-data transitions).
+    u8 saved_state =
+        (sptm_frame_kind(old_type) == 3 && sptm_frame_kind(new_type) == 3) ? entry[4] : 0;
+    memset(entry + 4, 0, 12);
+    entry[4] = saved_state;
     entry[2] = new_type;
 
     if (new_type == sptm.ft.xnu_iommu) {
@@ -551,8 +614,9 @@ bool sptm_nest_region(struct exc_info *ctx, bool nest)
 
 bool sptm_surt_update(struct exc_info *ctx, bool allocate)
 {
-    // Subpage roots are 128-byte slots inside a SUBPAGE frame.
-    u64 root = (ctx->regs[0] & ~SPTM_PAGE_MASK) + ctx->regs[1] * 128;
+    // Subpage roots are 1024-byte slots in macOS 27+ (128-byte slots in 26.6.2).
+    size_t slot_size = sptm.abi_27 ? 1024 : 128;
+    u64 root = (ctx->regs[0] & ~SPTM_PAGE_MASK) + ctx->regs[1] * slot_size;
     struct sptm_surt_root *surt = sptm_find_surt_root(root);
 
     if (allocate) {
@@ -575,7 +639,7 @@ bool sptm_surt_update(struct exc_info *ctx, bool allocate)
         memset(surt, 0, sizeof(*surt));
     }
 
-    memset((void *)root, 0, 128);
+    memset((void *)root, 0, slot_size);
     sysop("dsb sy");
     ctx->regs[0] = SPTM_STATUS_SUCCESS;
     return true;

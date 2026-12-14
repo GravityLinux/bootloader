@@ -34,7 +34,7 @@
 #define SPTM_MAX_DART_CLOCKS     32
 #define SPTM_MAX_DART_TUNABLES   256
 #define SPTM_MAX_DART_CLOCK_REFS 64
-#define SPTM_MAX_SURT_ROOTS      128
+#define SPTM_MAX_SURT_ROOTS      512
 #define SPTM_MAX_COMMPAGE_RW     2
 
 #define SPTM_TXM_RECORD_OFFSET 0x3c00
@@ -42,6 +42,7 @@
 #define SPTM_TXM_MAX_WORDS     7
 
 #define SPTM_SART_ENTRIES    16
+#define SPTM_SART4_ENTRIES   24
 #define SPTM_SART_PAGE_SHIFT 12
 
 #define SPTM_NVME_HARDWARE_TAGS 64
@@ -153,6 +154,9 @@
 
 #define SPTM_FRAME_INVALID 0xff
 
+#define SPTM_FRAME_STATE_TAGGED      BIT(2)
+#define SPTM_FRAME_STATE_SK_REALTIME BIT(3)
+
 struct sptm_frame_types {
     u8 untyped;
     u8 unused;
@@ -247,19 +251,25 @@ struct sptm_dart {
     const struct sptm_dart_tunable *tunable_entries;
     u16 dapf_count;
     u8 clock_count;
+    u8 smmu_count;
+    u8 major;
+    u8 minor;
     u16 tunable_count;
     u32 flags;
     u64 instances[SPTM_MAX_DART_INSTANCES];
+    u64 smmu_instances[SPTM_MAX_DART_INSTANCES];
     u32 boot_streams[(SPTM_MAX_DART_SIDS + 31) / 32];
     u32 saved_streams[SPTM_MAX_DART_INSTANCES][(SPTM_MAX_DART_SIDS + 31) / 32];
     u32 saved_tlimit[SPTM_MAX_DART_INSTANCES];
     u32 saved_teqreserve[SPTM_MAX_DART_INSTANCES];
     bool sid_exceptions;
     u16 interrupt_status_offset;
+    u16 interrupt_enable_offset;
     bool saved_valid;
     bool limits_valid;
     bool powered;
     bool clock_active;
+    bool sk_clock_held;
 };
 
 struct sptm_dart_sid {
@@ -346,14 +356,23 @@ struct sptm_state {
     struct sptm_frame_types ft;
     size_t host_rt_restore_count;
     u64 host_rt_restore_pages[SPTM_MAX_SCRATCH_ENTRIES];
+    u64 dram_base;
+    u64 dram_size;
     u64 managed_start;
     u64 managed_end;
     u64 physmap_base;
     u64 physmap_end;
+    u64 tag_storage_start;
+    u64 tag_storage_end;
+    u32 n_tag_storage_frames;
     u64 scratch_pa;
     u64 kernel_root;
+    u64 empty_ttbr0_pa;
     u64 panic_state_pa;
     u64 frame_table_pa;
+    u64 bootstrap_pa;
+    u64 bootargs_pa;
+    u64 xnu_exc_return_va;
     u64 uat_global_state;
     u64 uat_gpu_contexts;
     u64 uat_shared_l2_pa;
@@ -369,8 +388,10 @@ struct sptm_state {
     u64 txm_info_va;
     u64 sart_base;
     u64 sart_canary;
-    u16 sart_protected_mask;
-    u16 sart_guarded_mask;
+    u32 sart_version;
+    u32 sart_entries;
+    u32 sart_protected_mask;
+    u32 sart_guarded_mask;
     bool sart_exclusive_bounds;
     spinlock_t service_lock;
     struct sptm_cpu cpus[MAX_CPUS];
@@ -406,6 +427,7 @@ u64 sptm_scratch_pa(struct exc_info *ctx);
 
 /* DART */
 bool sptm_dart_flush_all(struct sptm_dart *dart);
+bool sptm_dart_clear_errors(const struct sptm_dart *dart);
 bool sptm_dart_power(struct exc_info *ctx, struct sptm_dart *dart, bool power_up);
 bool sptm_dart_init(struct exc_info *ctx, struct sptm_dart *dart);
 bool sptm_handle_dart(struct exc_info *ctx, u32 endpoint);
@@ -418,6 +440,7 @@ bool sptm_is_root_type(u8 type);
 bool sptm_is_io_type(u8 type);
 bool sptm_is_sk_cpu_type(u8 type);
 u8 *sptm_frame_entry(u64 pa);
+u8 *sptm_tag_storage_entry(u64 data_pa);
 void sptm_adjust_table_valid(u64 slot, int delta);
 
 /* UAT */
@@ -429,7 +452,9 @@ bool sptm_handle_uat(struct exc_info *ctx, u32 endpoint);
 struct sptm_surt_root *sptm_find_surt_root(u64 root);
 void sptm_publish_stage1(void);
 void sptm_publish_commpage_policy(void);
+bool sptm_set_papt_attr(u64 pa, u8 mair_idx, u8 sh, bool nc_host);
 bool sptm_retype_frame(struct exc_info *ctx);
+bool sptm_tag_papt_multipage(struct exc_info *ctx, bool tag);
 bool sptm_configure_shared_region(struct exc_info *ctx);
 bool sptm_map_page(struct exc_info *ctx);
 bool sptm_map_table(struct exc_info *ctx);

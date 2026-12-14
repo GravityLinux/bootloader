@@ -68,7 +68,8 @@ static bool sptm_dart_remap(int node, u32 sid, u32 *target)
 }
 
 static void sptm_dart_instances(int node, int *path, struct sptm_init_instances *trad,
-                                struct sptm_init_instances *fpag, struct sptm_init_instances *fpad)
+                                struct sptm_init_instances *smmu, struct sptm_init_instances *fpag,
+                                struct sptm_init_instances *fpad)
 {
     u32 size;
     const char *instances = adt_getprop(adt, node, "instance", &size);
@@ -77,6 +78,8 @@ static void sptm_dart_instances(int node, int *path, struct sptm_init_instances 
         const char *tag = instances + index * 16;
         if (!memcmp(tag, "TRAD", 4))
             kind = trad;
+        else if (!memcmp(tag, "UMMS", 4))
+            kind = smmu;
         else if (!memcmp(tag, "FPAG", 4))
             kind = fpag;
         else if (!memcmp(tag, "FPAD", 4))
@@ -246,8 +249,8 @@ static void sptm_init_darts(struct sptm_allocator *allocator)
 
         path[depth] = node;
         path[depth + 1] = 0;
-        struct sptm_init_instances trad = {0}, fpag = {0}, fpad = {0};
-        sptm_dart_instances(node, path, &trad, &fpag, &fpad);
+        struct sptm_init_instances trad = {0}, smmu = {0}, fpag = {0}, fpad = {0};
+        sptm_dart_instances(node, path, &trad, &smmu, &fpag, &fpad);
         if (!trad.count || trad.count > SPTM_MAX_DART_INSTANCES)
             continue;
 
@@ -267,6 +270,8 @@ static void sptm_init_darts(struct sptm_allocator *allocator)
         dart->sid_count = sid_count;
         dart->instance_count = trad.count;
         memcpy(dart->instances, trad.base, sizeof(dart->instances));
+        dart->smmu_count = min(smmu.count, (u32)SPTM_MAX_DART_INSTANCES);
+        memcpy(dart->smmu_instances, smmu.base, sizeof(dart->smmu_instances));
         dart->flags = sptm_dart_flags(node);
         dart->dapf_entries = dapf;
         dart->dapf_count = sptm_dart_dapf(node, &fpad, dapf);
@@ -288,9 +293,11 @@ static void sptm_init_sart(void)
     adt_get_reg(adt, path, "reg", 1, &canary_base, NULL);
     sptm.sart_base = base;
     sptm.sart_canary = canary_base + sptm_adt_integer(node, "power-canary-offset", 0);
+    sptm.sart_version = sptm_adt_integer(node, "sart-version", 3);
+    sptm.sart_entries = sptm.sart_version >= 4 ? SPTM_SART4_ENTRIES : SPTM_SART_ENTRIES;
     sptm.sart_exclusive_bounds = sptm_adt_has(node, "exclusive-bounds");
     // Entries already live at handoff belong to firmware.
-    for (u32 index = 0; index < SPTM_SART_ENTRIES; index++) {
+    for (u32 index = 0; index < sptm.sart_entries; index++) {
         if (read32(base + index * sizeof(u32)) & 0xff)
             sptm.sart_protected_mask |= BIT(index);
     }
