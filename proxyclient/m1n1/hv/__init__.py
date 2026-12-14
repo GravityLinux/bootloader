@@ -2169,6 +2169,7 @@ class HV(Reloadable):
                 0xd51c12a0,   # msr SMPRIMAP_EL2    (s3_4_c1_c2_5)
                 0xd51cfc00,   # msr guarded c12 state (s3_4_c15_c12_0)
                 0xd519fd80,   # msr Apple physical timer ctl (s3_1_c15_c13_4)
+                0xd51df1c0,   # msr guarded impdef (s3_5_c15_c1_6)
                 0xd51df2c0,   # msr WATCHDOGDIAG0 (s3_5_c15_c2_6)
                 0xd51cffc0,   # msr JCTL_EL0       (s3_4_c15_c15_6)
                 0xd51ef300,   # msr SPRR_UMPRR_EL1 (s3_6_c15_c3_0)
