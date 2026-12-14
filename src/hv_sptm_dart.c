@@ -326,6 +326,41 @@ static bool sptm_dart_disable_all_interrupts(struct exc_info *ctx, struct sptm_d
     return true;
 }
 
+bool sptm_handle_dart_sk(struct exc_info *ctx, u32 endpoint)
+{
+    struct sptm_dart *dart = sptm_find_dart(ctx->regs[0]);
+    if (!dart) {
+        ctx->regs[0] = 1;
+        return true;
+    }
+
+    bool handled = true;
+    spin_lock(&sptm.service_lock);
+    switch (endpoint) {
+        case 0: /* FLUSH_SID */
+            handled = sptm_dart_flush_sid(dart, ctx->regs[4]);
+            ctx->regs[0] = handled ? 1 : 0;
+            break;
+        case 1: /* TLBI_BARRIER */
+            sysop("dsb sy");
+            ctx->regs[0] = 1;
+            break;
+        case 2: /* ACQUIRE_CLOCK_PROTECTION */
+            dart->sk_clock_held = true;
+            ctx->regs[0] = 1;
+            break;
+        case 3: /* RELEASE_CLOCK_PROTECTION */
+            dart->sk_clock_held = false;
+            ctx->regs[0] = 1;
+            break;
+        default:
+            handled = false;
+            break;
+    }
+    spin_unlock(&sptm.service_lock);
+    return handled;
+}
+
 bool sptm_handle_dart(struct exc_info *ctx, u32 endpoint)
 {
     struct sptm_dart *dart = sptm_find_dart(ctx->regs[0]);

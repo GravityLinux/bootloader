@@ -190,12 +190,12 @@ static void hv_set_gxf_vbar(void)
 
 void hv_start(void *entry, u64 regs[4])
 {
-    sptm_boot_prepare_start(&entry, regs, false);
-
     if (boot_cpu_idx == -1) {
         printf("Boot CPU has not been found, can't start hypervisor\n");
         return;
     }
+
+    sptm_boot_prepare_start(boot_cpu_idx, &entry, regs, false);
 
     // Give the guest this core's identity instead of stale firmware state.
     msr(VMPIDR_EL2, mrs(MPIDR_EL1));
@@ -350,10 +350,15 @@ static void hv_enter_secondary(void *entry, u64 regs[4])
 
 void hv_start_secondary(int cpu, void *entry, u64 regs[4])
 {
-    sptm_boot_prepare_start(&entry, regs, true);
+    sptm_boot_prepare_start(cpu, &entry, regs, true);
 
-    if (!cpu_features->apple_sysregs_unlocked)
+    if (!cpu_features->apple_sysregs_unlocked) {
         hv_capture_guest_el12_state(&hv_secondary_info);
+        sptm_sk_get_cold_el12(&hv_secondary_info.guest_ttbr0, &hv_secondary_info.guest_ttbr1,
+                              &hv_secondary_info.guest_tcr, &hv_secondary_info.guest_mair,
+                              &hv_secondary_info.guest_amair, &hv_secondary_info.guest_contextidr,
+                              &hv_secondary_info.guest_vbar, &hv_secondary_info.guest_sctlr);
+    }
 
     mmu_init_secondary(cpu);
     smp_call4(cpu, hv_init_secondary, (u64)&hv_secondary_info, 0, 0, 0);

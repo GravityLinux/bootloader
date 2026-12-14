@@ -213,6 +213,60 @@ struct sptm_frame_types {
     u8 count;
 };
 
+#define SPTM_SK_MAX_TABLES 4
+
+struct sptm_sk_table {
+    u64 entry_va;
+    u64 caller_mask;
+    bool valid;
+};
+
+enum sptm_rg_domain {
+    SPTM_DOMAIN_XNU = 0,
+    SPTM_DOMAIN_CL4 = 1,
+};
+
+struct sptm_el1_ctx {
+    u64 regs[31];
+    u64 dregs[8]; /* d8..d15 */
+    u64 sp_el0;
+    u64 sp_el1;
+    u64 elr_el2;
+    u64 spsr_el2;
+    u64 ttbr0_el1;
+    u64 ttbr1_el1;
+    u64 tcr_el1;
+    u64 mair_el1;
+    u64 amair_el1;
+    u64 sctlr_el1;
+    u64 vbar_el1;
+    u64 elr_el1;
+    u64 spsr_el1;
+    u64 esr_el1;
+    u64 far_el1;
+    u64 afsr0_el1;
+    u64 afsr1_el1;
+    u64 contextidr_el1;
+    u64 cpacr_el1;
+    u64 tpidr_el0;
+    u64 tpidrro_el0;
+    u64 tpidr_el1;
+    u64 cntkctl_el1;
+    u64 par_el1;
+    u64 mdscr_el1;
+};
+
+struct sptm_rg_cpu {
+    enum sptm_rg_domain domain;
+    bool cl4_bootstrapping;
+    bool cl4_primary_boot;
+    bool rg_active;
+    bool rg_interrupted;
+    struct sptm_el1_ctx xnu_ctx;
+    struct sptm_el1_ctx rg_caller_ctx;
+    struct sptm_el1_ctx cl4_ctx;
+};
+
 #define SPTM_COMMPAGE_USER_TIMEBASE_OFFSET 0x90
 #define SPTM_COMMPAGE_CONT_HWCLOCK_OFFSET  0x91
 #define SPTM_COMMPAGE_HW_TPRO_OFFSET       0x10c
@@ -373,6 +427,16 @@ struct sptm_state {
     u64 bootstrap_pa;
     u64 bootargs_pa;
     u64 xnu_exc_return_va;
+    /* ExclaveOS / cL4 & RingGate state */
+    bool cl4_enabled;
+    u64 cl4_entry;
+    u64 cl4_handoff_pa;
+    u64 cl4_ttbr0_pa;
+    u64 cl4_ttbr1_pa;
+    u64 cl4_alloc_start;
+    u64 cl4_alloc_end;
+    struct sptm_sk_table sk_tables[SPTM_SK_MAX_TABLES];
+    struct sptm_rg_cpu rg_cpus[MAX_CPUS];
     u64 uat_global_state;
     u64 uat_gpu_contexts;
     u64 uat_shared_l2_pa;
@@ -431,6 +495,7 @@ bool sptm_dart_clear_errors(const struct sptm_dart *dart);
 bool sptm_dart_power(struct exc_info *ctx, struct sptm_dart *dart, bool power_up);
 bool sptm_dart_init(struct exc_info *ctx, struct sptm_dart *dart);
 bool sptm_handle_dart(struct exc_info *ctx, u32 endpoint);
+bool sptm_handle_dart_sk(struct exc_info *ctx, u32 endpoint);
 
 /* Frame ownership */
 void sptm_init_frame_types(bool abi_27);
@@ -473,5 +538,12 @@ bool sptm_handle_xnu_bootstrap(struct exc_info *ctx, u32 endpoint);
 bool sptm_handle_txm(struct exc_info *ctx, u32 endpoint);
 bool sptm_handle_sart(struct exc_info *ctx, u32 endpoint);
 bool sptm_handle_nvme(struct exc_info *ctx, u32 endpoint);
+
+/* ExclaveOS / cL4 & RingGate */
+void sptm_sk_init_cpu_boot(u32 cpu_id, bool secondary, u64 xnu_entry, u64 bootargs_va,
+                           u64 bootstrap_va);
+void sptm_sk_prepare_start(void **entry, u64 regs[4], bool secondary);
+bool sptm_handle_sk_bootstrap(struct exc_info *ctx, u32 endpoint);
+bool sptm_handle_control(struct exc_info *ctx, u8 cmd);
 
 #endif
