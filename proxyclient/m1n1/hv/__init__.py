@@ -1762,6 +1762,7 @@ class HV(Reloadable):
                            "/arm-io/usb-drd%d",
                            "/arm-io/acio%d",
                            "/arm-io/acio-cpu%d",
+                           "/arm-io/acio-phy-cpu%d",
                            "/arm-io/dart-acio%d",
                            "/arm-io/apciec%d",
                            "/arm-io/dart-apciec%d",
@@ -1774,6 +1775,8 @@ class HV(Reloadable):
                            "/arm-io/atc%d-dpphy",
                            "/arm-io/atc%d-dpin0",
                            "/arm-io/atc%d-dpin1",
+                           "/arm-io/atc%d-dpin2",
+                           "/arm-io/atc%d-dpin3",
                            "/arm-io/atc-phy%d",
                           ):
                 name = prefix % idx
