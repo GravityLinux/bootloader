@@ -553,6 +553,53 @@ void usb_iodev_shutdown(void)
     }
 }
 
+void usb_iodev_shutdown_unused(void)
+{
+    for (int i = 0; i < USB_IODEV_COUNT; i++) {
+        if (iodev_get_usage(IODEV_USB0 + i))
+            continue;
+
+        struct iodev *usb_iodev = iodev_unregister_device(IODEV_USB0 + i);
+        if (usb_iodev) {
+            printf("USB%d: shutdown (unused)\n", i);
+            usb_dwc3_shutdown(usb_iodev->opaque);
+            free(usb_iodev);
+        }
+
+        struct usb_drd_regs usb_regs;
+        if (usb_drd_get_regs(i, &usb_regs) < 0)
+            continue;
+
+        char drd_path[sizeof(FMT_DRD_PATH)];
+        snprintf(drd_path, sizeof(drd_path), FMT_DRD_PATH, i);
+        if (chip_id == T8140)
+            strcpy(drd_path, "/arm-io/usb-drd");
+
+        if (pmgr_adt_power_is_active(drd_path) == 1) {
+            /* Restore USB2 PHY and pipehandler to POR defaults without resetting ATCx_USB_AON
+             * (resetting ATCx_USB_AON disturbs ATCx_PHYMXWRAP / ACIOPHY). */
+            write32(usb_regs.atc + 0x00, 0x00000004);
+            udelay(10);
+            set32(usb_regs.atc + USB2PHY_CTL, BIT(3));
+            udelay(10);
+            set32(usb_regs.atc + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+            udelay(10);
+            set32(usb_regs.atc + USB2PHY_CTL, USB2PHY_CTL_RESET);
+            udelay(10);
+            clear32(usb_regs.atc + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+            udelay(10);
+            write32(usb_regs.atc + 0x08, 0x01c00004);
+            write32(usb_regs.atc + 0x1c, 0x608c0813);
+
+            write32(usb_regs.drd_regs_unk3 + PIPEHANDLER_AON_GEN, 0x00000000);
+            write32(usb_regs.drd_regs_unk3 + PIPEHANDLER_MUX_CTRL, 0x00000042);
+            write32(usb_regs.drd_regs_unk3 + PIPEHANDLER_NONSELECTED_OVERRIDE, 0x00011332);
+
+            pmgr_adt_reset(drd_path);
+        }
+    }
+}
+
 void usb_iodev_vuart_setup(iodev_id_t iodev)
 {
     if (iodev < IODEV_USB0 || iodev >= IODEV_USB0 + USB_IODEV_COUNT)
