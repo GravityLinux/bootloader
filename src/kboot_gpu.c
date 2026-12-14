@@ -553,11 +553,22 @@ static int populate_gpu_memory(void *dt, int gpu, int sgx)
         {"gfx-handoff", "handoff"},
         {"gfx-data", "firmware"},
         {"gfx1-data", "firmware-secondary"},
+        {"gfx-data-shared-ro", "firmware-shared-ro"},
+        {"gfx1-data-shared-ro", "firmware-secondary-shared-ro"},
     };
 
     size_t region_count = 5;
     if (fdt_stringlist_search(dt, gpu, "memory-region-names", "firmware-secondary") >= 0)
         region_count = 6;
+
+    /* The shared read-only carveouts are optional, but come as a pair on dual-ASC GPUs. */
+    if (fdt_stringlist_search(dt, gpu, "memory-region-names", "firmware-shared-ro") >= 0 ||
+        fdt_stringlist_search(dt, gpu, "memory-region-names", "firmware-secondary-shared-ro") >=
+            0) {
+        if (region_count != 6)
+            bail("FDT: GPU: shared RO requires both ASC firmware descriptors\n");
+        region_count = 8;
+    }
 
     int name_count = fdt_stringlist_count(dt, gpu, "memory-region-names");
     if (name_count < 0 || (size_t)name_count != region_count)
