@@ -9,6 +9,7 @@
 // Headroom for fixed boot objects and ADT-derived platform configuration.
 #define SPTM_AUX_FIXED_SIZE        (96 * SZ_1M)
 #define SPTM_CPU_STACK_WINDOW_SIZE SZ_1M
+#define SPTM_CL4_ALLOC_WINDOW_SIZE (512 * SZ_1M)
 // TXM indexes a compile-time channel array (16 slots on T6041, 36 on T6050),
 // even when fewer CPU IDs are present in the ADT. Back every supported slot.
 #define SPTM_TXM_BOOT_CHANNELS     64
@@ -30,6 +31,7 @@
 #define SPTM_LEAF_DATA       0x60000000000703ULL
 #define SPTM_LEAF_DATA_OUTER 0x60000000000603ULL
 #define SPTM_LEAF_DATA_NC    0x60000000000407ULL
+#define SPTM_BLOCK_RWX_OUTER 0x601ULL
 #define SPTM_TABLE_DESC      3
 
 #define MACHO_MAGIC_64      0xfeedfacf
@@ -399,6 +401,134 @@ static void sptm_boot_sort_io_filters(struct sptm_boot_io_filter *filters, u32 c
         }
         filters[position] = value;
     }
+}
+
+static u64 sptm_cl4_alloc_table(struct sptm_boot_context *context)
+{
+    u64 pa = sptm_boot_alloc_page(context);
+    sptm_boot_set_frame(context, pa, sptm.ft.sk_default, 0, 0);
+    return pa;
+}
+
+static void sptm_cl4_map_page(struct sptm_boot_context *context, u64 root, u64 va, u64 pa,
+                              u64 attrs)
+{
+    u64 table = root;
+    for (u32 level = 1, shift = 36; level <= 2; level++, shift -= 11) {
+        u64 *slot = (u64 *)table + ((va >> shift) & 0x7ff);
+        if (!(*slot & 1))
+            *slot = sptm_cl4_alloc_table(context) | SPTM_TABLE_DESC;
+        table = *slot & SPTM_DESC_PA_MASK_16K;
+    }
+    ((u64 *)table)[(va >> SPTM_PAGE_SHIFT) & 0x7ff] = (pa & SPTM_DESC_PA_MASK_16K) | attrs;
+}
+
+static void sptm_cl4_map_range(struct sptm_boot_context *context, u64 root, u64 va, u64 pa,
+                               u64 size, u64 attrs)
+{
+    for (u64 off = 0; off < size; off += SPTM_PAGE_SIZE)
+        sptm_cl4_map_page(context, root, va + off, pa + off, attrs);
+}
+
+static void sptm_cl4_identity_map_blocks(struct sptm_boot_context *context, u64 root, u64 start,
+                                         u64 end, u64 block_attrs)
+{
+    for (u64 pa = ALIGN_DOWN(start, SZ_32M); pa < ALIGN_UP(end, SZ_32M); pa += SZ_32M) {
+        u64 *l1_slot = (u64 *)root + ((pa >> 36) & 0x7ff);
+        if (!(*l1_slot & 1))
+            *l1_slot = sptm_cl4_alloc_table(context) | SPTM_TABLE_DESC;
+        u64 l2 = *l1_slot & SPTM_DESC_PA_MASK_16K;
+        ((u64 *)l2)[(pa >> 25) & 0x7ff] = pa | block_attrs;
+    }
+}
+
+static void sptm_boot_setup_cl4(struct sptm_boot_context *context, int memory_map, int chosen,
+                                u64 guest_adt, u64 devtree_size, u64 aux_end,
+                                size_t frame_table_size, size_t managed_pages, u64 data_leaf)
+{
+    u64 rx_pa, rx_sz, rw_pa, rw_sz, le_pa, le_sz, ro_pa, ro_sz;
+    u64 entry_va, entry_sz, virt_va, virt_sz, dummy_pa, dummy_sz;
+
+    if (!sptm_boot_adt_region_opt(memory_map, "CL4-rx", &rx_pa, &rx_sz))
+        return;
+
+    sptm_boot_adt_region(memory_map, "CL4-rw", &rw_pa, &rw_sz);
+    sptm_boot_adt_region(memory_map, "CL4-le", &le_pa, &le_sz);
+    sptm_boot_adt_region(memory_map, "CL4-ro", &ro_pa, &ro_sz);
+    sptm_boot_adt_region(memory_map, "CL4-entry", &entry_va, &entry_sz);
+    sptm_boot_adt_region(memory_map, "CL4-virt", &virt_va, &virt_sz);
+    sptm_boot_adt_region(memory_map, "CL4-dummypage", &dummy_pa, &dummy_sz);
+
+    u64 cl4_ttbr0 = sptm_cl4_alloc_table(context);
+    u64 cl4_ttbr1 = sptm_cl4_alloc_table(context);
+
+    /* Identity-map DRAM in TTBR0 (RWX) so cL4 can execute its physical boot entry and access PA objects. */
+    sptm_cl4_identity_map_blocks(context, cl4_ttbr0, context->dram_base,
+                                 context->dram_base + context->dram_size, SPTM_BLOCK_RWX_OUTER);
+
+    /*
+     * Map the four BUND protection groups at virt_va + BUND offset:
+     *   CL4-rx (RX), CL4-rw (RW), CL4-le (RO), CL4-ro (RO).
+     */
+    u64 ro_leaf = data_leaf | (2ULL << 6); /* AP[2:1] = 10 -> EL1 RO */
+    sptm_cl4_map_range(context, cl4_ttbr1, virt_va + (rx_pa - rx_pa), rx_pa, rx_sz, SPTM_LEAF_CODE);
+    sptm_cl4_map_range(context, cl4_ttbr1, virt_va + (rw_pa - rx_pa), rw_pa, rw_sz, data_leaf);
+    sptm_cl4_map_range(context, cl4_ttbr1, virt_va + (le_pa - rx_pa), le_pa, le_sz, ro_leaf);
+    sptm_cl4_map_range(context, cl4_ttbr1, virt_va + (ro_pa - rx_pa), ro_pa, ro_sz, ro_leaf);
+
+    u64 handoff_pa = sptm_boot_alloc_page(context);
+    u64 scratch0_pa = sptm_boot_alloc_page(context);
+    u64 scratch1_pa = sptm_boot_alloc_page(context);
+
+    u64 alloc_start = aux_end;
+    u64 alloc_end = min(alloc_start + SPTM_CL4_ALLOC_WINDOW_SIZE,
+                        sptm.tag_storage_start ? sptm.tag_storage_start : context->managed_end);
+    assert(alloc_end > alloc_start);
+
+    /* Populate the 0x134-byte cL4 cold-entry handoff structure. */
+    write64(handoff_pa + 0x000, context->managed_start);
+    write64(handoff_pa + 0x008, context->managed_end - context->managed_start);
+    write64(handoff_pa + 0x010, alloc_start);
+    write64(handoff_pa + 0x018, ro_pa);
+    write64(handoff_pa + 0x020, rx_pa);
+    write64(handoff_pa + 0x028, rw_pa);
+    write64(handoff_pa + 0x030, le_pa);
+    write64(handoff_pa + 0x038, guest_adt);
+    write64(handoff_pa + 0x040, devtree_size);
+    write64(handoff_pa + 0x048, 0);
+    u32 entropy_len = 0;
+    const void *entropy = adt_getprop(adt, chosen, "cl4-entropy", &entropy_len);
+    if (entropy && entropy_len)
+        memcpy((void *)(handoff_pa + 0x050), entropy, min(entropy_len, 0xc0U));
+    write64(handoff_pa + 0x110, scratch0_pa);
+    write64(handoff_pa + 0x118, scratch1_pa);
+    write64(handoff_pa + 0x120, context->frame_table_pa);
+    write64(handoff_pa + 0x128, frame_table_size);
+    write32(handoff_pa + 0x130, (u32)managed_pages);
+
+    /* Frame-type cL4 regions per exclaves.md section 3.2. */
+    sptm_boot_set_frame_range(context, rx_pa, rx_pa + rx_sz, sptm.ft.sk_default);
+    sptm_boot_set_frame_range(context, rw_pa, rw_pa + rw_sz, sptm.ft.sk_default);
+    sptm_boot_set_frame_range(context, le_pa, le_pa + le_sz, sptm.ft.sk_default);
+    sptm_boot_set_frame_range(context, ro_pa, ro_pa + ro_sz, sptm.ft.sk_default);
+    sptm_boot_set_frame_range(context, dummy_pa, dummy_pa + dummy_sz, sptm.ft.sk_default);
+    sptm_boot_set_frame(context, handoff_pa, sptm.ft.sk_default, 0, 0);
+    sptm_boot_set_frame_range(context, alloc_start, alloc_end, sptm.ft.sk_default);
+    sptm_boot_set_frame(context, scratch0_pa, 0x40, 0, 0);
+    sptm_boot_set_frame(context, scratch1_pa, 0x02, 0, 0);
+
+    sptm.cl4_enabled = true;
+    sptm.cl4_entry = rx_pa + (entry_va - virt_va);
+    sptm.cl4_handoff_pa = handoff_pa;
+    sptm.cl4_ttbr0_pa = cl4_ttbr0;
+    sptm.cl4_ttbr1_pa = cl4_ttbr1;
+    sptm.cl4_alloc_start = alloc_start;
+    sptm.cl4_alloc_end = alloc_end;
+
+    printf("HV: SPTM cL4 configured: entry=0x%lx virt=0x%lx rx=0x%lx(0x%lx) rw=0x%lx(0x%lx) "
+           "le=0x%lx(0x%lx) ro=0x%lx(0x%lx) handoff=0x%lx alloc=[0x%lx..0x%lx)\n",
+           entry_va, virt_va, rx_pa, rx_sz, rw_pa, rw_sz, le_pa, le_sz, ro_pa, ro_sz, handoff_pa,
+           alloc_start, alloc_end);
 }
 
 u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text)
@@ -848,6 +978,12 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     sptm_uat_configure(context.uat_global_root_pa, sptm_adt_integer(sgx, "gfx-handoff-base", 0));
     sptm_init_platform(&context.allocator);
 
+    /* Configure ExclaveCore / cL4 boot if CL4-* regions were populated in the guest ADT. */
+    if (abi_27) {
+        sptm_boot_setup_cl4(&context, memory_map, chosen, guest_adt, bootargs->devtree_size,
+                            aux_end, frame_table_size, managed_pages, data_leaf);
+    }
+
     sptm_boot.entry = context.kernel_entry;
     sptm_boot.bootargs_va = sptm_boot_va(&context, bootargs_pa);
     sptm_boot.bootstrap_va = sptm_boot_va(&context, context.bootstrap_pa);
@@ -856,10 +992,17 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     return context.panic_state_pa;
 }
 
-void sptm_boot_prepare_start(void **entry, u64 regs[4], bool secondary)
+void sptm_boot_prepare_start(int cpu, void **entry, u64 regs[4], bool secondary)
 {
     if (!sptm_boot.ready)
         return;
+
+    if (sptm.cl4_enabled) {
+        sptm_sk_init_cpu_boot(cpu, secondary, sptm_boot.entry, sptm_boot.bootargs_va,
+                              sptm_boot.bootstrap_va);
+        sptm_sk_prepare_start(entry, regs, secondary);
+        return;
+    }
 
     *entry = (void *)sptm_boot.entry;
     regs[0] = secondary;

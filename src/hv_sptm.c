@@ -42,6 +42,10 @@ static bool sptm_handle_xnu_panic_begin(struct exc_info *ctx)
 static bool sptm_handle_dispatch(struct exc_info *ctx)
 {
     u64 dispatch = ctx->regs[16];
+    u8 ctrl = dispatch >> 56;
+    if (ctrl && !(dispatch & 0x00ffffffffffffffULL))
+        return sptm_handle_control(ctx, ctrl);
+
     u32 domain = (dispatch >> 48) & 0xff;
     u32 table = (dispatch >> 32) & 0xff;
     u32 endpoint = dispatch;
@@ -54,10 +58,14 @@ static bool sptm_handle_dispatch(struct exc_info *ctx)
             spin_lock(&sptm.service_lock);
             handled = sptm_handle_xnu_bootstrap(ctx, endpoint);
             spin_unlock(&sptm.service_lock);
+        } else if (domain == 0 && table == 2 && endpoint <= 3) {
+            spin_lock(&sptm.service_lock);
+            handled = sptm_handle_sk_bootstrap(ctx, endpoint);
+            spin_unlock(&sptm.service_lock);
         } else if (domain == 0 && table == 3 && endpoint <= 18) {
             handled = sptm_handle_dart(ctx, endpoint);
-        } else if (domain == 0 && table == 4 && endpoint <= 3) {
-            handled = sptm_handle_dart(ctx, endpoint);
+        } else if (domain == 0 && (table == 4 || table == 12) && endpoint <= 3) {
+            handled = sptm_handle_dart_sk(ctx, endpoint);
         } else if (domain == 0 && table == 5 && endpoint <= 2) {
             handled = sptm_handle_sart(ctx, endpoint);
         } else if (domain == 0 && table == 6 && endpoint <= 8) {
