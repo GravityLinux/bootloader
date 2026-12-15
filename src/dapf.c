@@ -236,7 +236,8 @@ struct entry {
 
 struct entry dapf_entries[] = {
     {"/arm-io/dart-aop", 1},     {"/arm-io/dart-mtp", 1},
-    {"/arm-io/dart-pmp", 1},     {"/arm-io/dart-dcp", 1},
+    {"/arm-io/dart-pmp", 1},     {"/arm-io/dart-pmp0", 1},
+    {"/arm-io/dart-dcp", 1},
     {"/arm-io/dart-dcpext0", 1}, {"/arm-io/dart-isp", 5},
     {"/arm-io/dart-isp0", 5},    {"/arm-io/dart-ane", 3},
     {"/arm-io/dart-ane0", 3},    {"/arm-io/dart-ave", 3},
