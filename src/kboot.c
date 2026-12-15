@@ -2545,6 +2545,8 @@ static int dt_set_pmp(void)
         bail("ADT: /chosen not found \n");
     int pmp_iop_anode = adt_path_offset(adt, "/arm-io/pmp/iop-pmp-nub");
     if (pmp_iop_anode < 0)
+        pmp_iop_anode = adt_path_offset(adt, "/arm-io/pmp0/iop-pmp0-nub");
+    if (pmp_iop_anode < 0)
         bail("ADT: /arm-io/pmp/iop-pmp-nub not found \n");
 
     u32 board_id, dram_vendor_id, dram_capacity = 0xFFFFFFFF;
