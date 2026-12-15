@@ -2371,6 +2371,22 @@ static int dt_set_display_provider_properties(void)
     return 0;
 }
 
+static const char *dt_vram_dcp_alias(const display_config_t *disp_cfg)
+{
+    if (disp_cfg && fdt_get_alias(dt, disp_cfg->dcp_alias))
+        return disp_cfg->dcp_alias;
+
+    if (fdt_get_alias(dt, "dcp"))
+        return "dcp";
+
+    for (size_t i = 0; i < ARRAY_SIZE(dcpext_aliases); i++) {
+        if (fdt_get_alias(dt, dcpext_aliases[i]))
+            return dcpext_aliases[i];
+    }
+
+    return disp_cfg ? disp_cfg->dcp_alias : "dcp";
+}
+
 static int dt_set_display(void)
 {
     if (dt_set_display_provider_properties() < 0)
@@ -2485,10 +2501,7 @@ static int dt_set_display(void)
 
     const display_config_t *disp_cfg = display_get_config();
 
-    if (disp_cfg)
-        ret = dt_vram_reserved_region(disp_cfg->dcp_alias, "disp0");
-    else
-        ret = dt_vram_reserved_region("dcp", "disp0");
+    ret = dt_vram_reserved_region(dt_vram_dcp_alias(disp_cfg), "disp0");
     if (ret)
         return ret;
 

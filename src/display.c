@@ -644,6 +644,13 @@ int display_init(void)
 
     int node = adt_path_offset(adt, disp_path);
     if (node < 0) {
+        char ext_path[32];
+        for (int i = 0; i < 8 && node < 0; i++) {
+            snprintf(ext_path, sizeof(ext_path), "/arm-io/dispext%d", i);
+            node = adt_path_offset(adt, ext_path);
+        }
+    }
+    if (node < 0) {
         printf("%s node not found!\n", disp_path);
         return -1;
     }
