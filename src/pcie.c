@@ -143,6 +143,7 @@ enum apcie_type {
     APCIE_T8132 = 4,
     APCIE_T8140 = 5,
     APCIE_T8142 = 6,
+    APCIE_T6050 = 7,
 };
 
 struct reg_info {
@@ -233,6 +234,20 @@ static const struct reg_info regs_t8142 = {
     .type = APCIE_T8142,
     .compat = APCIE_T8122,
     .shared_reg_count = 8,
+    .config_idx = 0,
+    .rc_idx = 1,
+    .phy_common_idx = 2,
+    .phy_idx = 2,
+    .phy_ctrl_reset = APCIE_PHY_CTRL_RESET_T8132,
+    .phy_ip_idx = 4,
+    .axi_idx = 5,
+    .fuse_idx = 6,
+};
+
+static const struct reg_info regs_t6050 = {
+    .type = APCIE_T6050,
+    .compat = APCIE_T8122,
+    .shared_reg_count = 16,
     .config_idx = 0,
     .rc_idx = 1,
     .phy_common_idx = 2,
@@ -344,6 +359,10 @@ static int pcie_init_controller(int controller, const char *path)
         fuse_bits = NULL;
         state->pcie_regs = &regs_t8142;
         printf("pcie: Initializing t8142 PCIe controller\n");
+    } else if (adt_is_compatible(adt, adt_offset, "apcie,t6050")) {
+        fuse_bits = NULL;
+        state->pcie_regs = &regs_t6050;
+        printf("pcie: Initializing t6050 PCIe controller\n");
     } else if (adt_is_compatible(adt, adt_offset, "apcie,t6040")) {
         fuse_bits = NULL;
         state->pcie_regs = &regs_t8132;
@@ -426,7 +445,10 @@ static int pcie_init_controller(int controller, const char *path)
     if (state->pcie_regs->compat == APCIE_T8122 || state->pcie_regs->type == APCIE_T8140) {
         // The T8122 init seems very similar to the T602X, with different offsets,
         // and with reg[2], [3] and [4] coalesced to reg[2] in the ADT.
-        state->phy_base[0] += state->pcie_regs->type == APCIE_T8142 ? 0x20000 : 0x8000;
+        state->phy_base[0] +=
+            (state->pcie_regs->type == APCIE_T8142 || state->pcie_regs->type == APCIE_T6050)
+                ? 0x20000
+                : 0x8000;
         state->phy_common_base += 0x4000;
     }
 
@@ -585,7 +607,8 @@ static int pcie_init_controller(int controller, const char *path)
         for (int phy = 0; phy < state->num_phys; phy++) {
             if (state->pcie_regs->type == APCIE_T602X) {
                 set32(state->phy_base[phy] + APCIE_PHY_CTRL, 0x300);
-            } else if (state->pcie_regs->type == APCIE_T8142) {
+            } else if (state->pcie_regs->type == APCIE_T8142 ||
+                       state->pcie_regs->type == APCIE_T6050) {
                 set32(state->phy_base[phy] + APCIE_PHY_CTRL, BIT(27));
             } else if (state->pcie_regs->compat == APCIE_T8122) {
                 set32(state->phy_base[phy] + APCIE_PHY_CTRL, 0x200);
@@ -703,7 +726,10 @@ static int pcie_init_controller(int controller, const char *path)
             write32(state->port_base[port] + 0x13c, 0x10);
             write32(state->port_base[port] + 0x800, 0x100100);
             write32(state->port_base[port] + 0x808, 0x1000ff);
-            write32(state->port_base[port] + 0x82c, 0x0);
+            if (state->pcie_regs->type == APCIE_T6050)
+                write32(state->port_base[port] + 0x82c, BIT(16));
+            else
+                write32(state->port_base[port] + 0x82c, 0x0);
             if (state->pcie_regs->compat == APCIE_T8122 || state->pcie_regs->type == APCIE_T8140) {
                 for (int i = 0; i < 16; i++) {
                     write32(state->port_base[port] + 0x3000 + 4 * i, 0);
@@ -765,6 +791,13 @@ static int pcie_init_controller(int controller, const char *path)
             set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x400);
 
             set32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
+            if (state->pcie_regs->type == APCIE_T6050) {
+                if (poll32(state->port_base[port] + 0xa8, BIT(0), BIT(0), 250000)) {
+                    printf("pcie: Port reset handshake timed out on %s\n", bridge);
+                    return -1;
+                }
+                clear32(state->port_base[port] + APCIE_T602X_PORT_RESET, BIT(16));
+            }
         } else {
             /* PERSTN */
             set32(state->port_base[port] + APCIE_PORT_RESET, APCIE_PORT_RESET_DIS);
