@@ -370,7 +370,7 @@ static int dt_copy_cio4_tunables(void *dt, int adt_node, int fdt_node, __always_
 {
     const char *adt_path = adt_get_name(adt, adt_node);
 
-    if (!adt_is_compatible_at(adt, adt_node, "atc-phy,t6040", 0))
+    if (!adt_is_compatible(adt, adt_node, "atc-phy,t6040"))
         return 0;
 
     for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t6040); i++) {
@@ -407,6 +407,7 @@ const char *atcphy_compatibles[] = {
 
 const char *atcphy_t6040_compatibles[] = {
     "apple,t6040-atcphy",
+    "apple,t6050-atcphy",
 };
 
 int kboot_setup_atc(void *dt)
