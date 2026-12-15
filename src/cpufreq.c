@@ -75,6 +75,7 @@ static u32 pstate_reg_to_pstate(u64 val)
         case T6040:
         case T6041:
         case T8142:
+        case T6050:
             return FIELD_GET(CLUSTER_PSTATE_DESIRED1, val);
         default:
             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
@@ -121,6 +122,7 @@ static int set_pstate(const struct cluster_t *cluster, uint32_t pstate)
             case T6040:
             case T6041:
             case T8142:
+            case T6050:
                 val &= ~CLUSTER_PSTATE_DESIRED1;
                 val |= CLUSTER_PSTATE_SET | FIELD_PREP(CLUSTER_PSTATE_DESIRED1, pstate);
                 break;
@@ -226,6 +228,7 @@ int cpufreq_init_cluster(const struct cluster_t *cluster, const struct feat_t *f
         case T6040:
         case T6041:
         case T8142:
+        case T6050:
             /* Write to 0x440f8 serrors in raw boot mode */
             break;
         default:
@@ -409,6 +412,13 @@ static const struct cluster_t t8142_clusters[] = {
     {},
 };
 
+static const struct cluster_t t6050_clusters[] = {
+    {"MCPU0", 0x210e00000, false, 2, 5},
+    {"MCPU1", 0x211e00000, false, 2, 5},
+    {"PCPU0", 0x212e00000, true, 2, 6},
+    {},
+};
+
 const struct cluster_t *cpufreq_get_clusters(void)
 {
     switch (chip_id) {
@@ -457,6 +467,8 @@ const struct cluster_t *cpufreq_get_clusters(void)
             return t6040_clusters;
         case T8142:
             return t8142_clusters;
+        case T6050:
+            return t6050_clusters;
         default:
             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
             return NULL;
@@ -584,6 +596,7 @@ const struct feat_t *cpufreq_get_features(void)
         case T8140:
         case T6040:
         case T6041:
+        case T6050:
             return t8132_features;
         default:
             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
