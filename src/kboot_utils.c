@@ -17,14 +17,11 @@
     } while (0)
 
 int adt_device_prefix_addrs(const char *adt_prefix, int max_devs, int regnum,
-                            adt_dev_node_address devs[ADT_MAX_PREFIX_DEVS])
+                            adt_dev_node_address *devs)
 {
     int adt_prefix_len = strlen(adt_prefix);
     int count = 0;
     int path[8];
-
-    if (max_devs > ADT_MAX_PREFIX_DEVS)
-        bail("ADT: max_devs exceeds ADT_MAX_PREFIX_DEVS (%d)\n", ADT_MAX_PREFIX_DEVS);
 
     int node = adt_path_offset_trace(adt, "/arm-io", path);
     if (node < 0)
@@ -45,6 +42,9 @@ int adt_device_prefix_addrs(const char *adt_prefix, int max_devs, int regnum,
         char suffix = name[adt_prefix_len];
         if (suffix != '\0' && (suffix < '0' || suffix > '9'))
             continue;
+
+        if (count >= max_devs)
+            bail("ADT: more than %d devices matching %s\n", max_devs, adt_prefix);
 
         path[pp] = node;
         devs[count].node = node;
@@ -88,6 +88,9 @@ int kboot_setup_matching_nodes(void *dt, int max_devices, const char *adt_prefix
 {
     adt_dev_node_address adt_devices[ADT_MAX_PREFIX_DEVS] = {0};
     int node = 0;
+
+    if (max_devices > ADT_MAX_PREFIX_DEVS)
+        bail("ADT: max_devices exceeds ADT_MAX_PREFIX_DEVS (%d)\n", ADT_MAX_PREFIX_DEVS);
 
     int devs = adt_device_prefix_addrs(adt_prefix, max_devices, adt_reg_idx, adt_devices);
     if (devs < 0) {

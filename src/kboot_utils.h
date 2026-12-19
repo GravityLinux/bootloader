@@ -14,7 +14,7 @@ typedef struct adt_dev_node_address {
 } adt_dev_node_address;
 
 int adt_device_prefix_addrs(const char *adt_prefix, int max_devs, int regnum,
-                            adt_dev_node_address devs[ADT_MAX_PREFIX_DEVS]);
+                            adt_dev_node_address *devs);
 int adt_die_count(void);
 
 int dt_get_soc_path(char *path, size_t size, int die, int die_count);
