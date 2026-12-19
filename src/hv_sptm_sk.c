@@ -226,19 +226,8 @@ bool sptm_sk_get_cold_el12(u64 *ttbr0, u64 *ttbr1, u64 *tcr, u64 *mair, u64 *ama
     return true;
 }
 
-static bool sptm_sk_retype(struct exc_info *ctx)
+void sptm_apply_sk_retype(u64 pa, u8 *entry, u8 old_type, u8 new_type, u64 sk_flags)
 {
-    u64 pa = ctx->regs[0] & ~SPTM_PAGE_MASK;
-    u8 new_type = ctx->regs[2];
-    u64 sk_flags = ctx->regs[3];
-
-    u8 *entry = sptm_frame_entry(pa);
-    if (!entry) {
-        ctx->regs[0] = SPTM_STATUS_SUCCESS;
-        return true;
-    }
-
-    u8 old_type = entry[2];
     u8 old_state = entry[4];
     u8 sh = !cpu_features->apple_sysregs_unlocked ? 2 : 3;
 
@@ -288,7 +277,22 @@ static bool sptm_sk_retype(struct exc_info *ctx)
         sptm_set_papt_attr(pa, MAIR_IDX_NORMAL, sh, false);
         sptm_publish_stage1();
     }
+}
 
+static bool sptm_sk_retype(struct exc_info *ctx)
+{
+    u64 pa = ctx->regs[0] & ~SPTM_PAGE_MASK;
+    u8 new_type = ctx->regs[2];
+    u64 sk_flags = ctx->regs[3];
+
+    u8 *entry = sptm_frame_entry(pa);
+    if (!entry) {
+        ctx->regs[0] = SPTM_STATUS_SUCCESS;
+        return true;
+    }
+
+    u8 old_type = entry[2];
+    sptm_apply_sk_retype(pa, entry, old_type, new_type, sk_flags);
     entry[2] = new_type;
     sysop("dsb ishst");
     ctx->regs[0] = SPTM_STATUS_SUCCESS;

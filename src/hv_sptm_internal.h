@@ -544,6 +544,7 @@ void sptm_sk_init_cpu_boot(u32 cpu_id, bool secondary, u64 xnu_entry, u64 bootar
                            u64 bootstrap_va);
 void sptm_sk_prepare_start(void **entry, u64 regs[4], bool secondary);
 bool sptm_handle_sk_bootstrap(struct exc_info *ctx, u32 endpoint);
+void sptm_apply_sk_retype(u64 pa, u8 *entry, u8 old_type, u8 new_type, u64 sk_flags);
 bool sptm_handle_ringgate(struct exc_info *ctx, u32 endpoint);
 bool sptm_handle_control(struct exc_info *ctx, u8 cmd);
 

@@ -255,6 +255,8 @@ bool sptm_retype_frame(struct exc_info *ctx)
         (sptm_frame_kind(old_type) == 3 && sptm_frame_kind(new_type) == 3) ? entry[4] : 0;
     memset(entry + 4, 0, 12);
     entry[4] = saved_state;
+    if (sptm_is_sk_cpu_type(old_type) || sptm_is_sk_cpu_type(new_type))
+        sptm_apply_sk_retype(pa, entry, old_type, new_type, ctx->regs[3]);
     entry[2] = new_type;
 
     if (new_type == sptm.ft.xnu_iommu) {
