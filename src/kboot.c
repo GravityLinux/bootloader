@@ -3315,7 +3315,7 @@ int kboot_prepare_dt(void *fdt)
         return -1;
     if (dt_disable_missing_devs("usb-drd", "usb@", 8))
         return -1;
-    if (dt_disable_missing_devs("i2c", "i2c@", 8))
+    if (dt_disable_missing_devs("i2c", "i2c@", 16))
         return -1;
     if (dt_setup_sio())
         return -1;
