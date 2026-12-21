@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-import io, sys, traceback, struct, array, bisect, os, plistlib, signal, runpy, secrets
+import io, sys, traceback, struct, array, bisect, os, plistlib, signal, runpy
 from construct import *
 
 from ..asm import ARMAsm
@@ -20,10 +20,6 @@ __all__ = ["HV"]
 
 class HV(Reloadable):
     PAC_MASK = 0xfffff00000000000
-
-    # Apple AMCC read-only region bounds, encoded as trapped sysreg tuples.
-    AMCC_RORGN_BEGIN = (3, 0, 11, 1, 2)
-    AMCC_RORGN_END = (3, 0, 11, 1, 3)
 
     PTE_VALID               = 1 << 0
 
@@ -97,7 +93,6 @@ class HV(Reloadable):
         self.symbols = []
         self.symbol_dict = {}
         self.sysreg = {}
-        self.sysreg_ro_overrides = {}
         self.novm = False
         self._in_handler = False
         self._sigint_pending = False
@@ -125,8 +120,6 @@ class HV(Reloadable):
         self.switching_context = False
         self.show_timestamps = False
         self.virtio_devs = {}
-        self.sptm_symbols = None
-        self.sptm_panic_state_pa = 0
         self.adt_alloc_size = 0
 
     def _reloadme(self):
@@ -721,16 +714,6 @@ class HV(Reloadable):
                 self.log("Guest is shutting down CPU")
                 self.p.hv_exit_cpu()
                 del self.started_cpus[self.ctx.cpu_id]
-        elif enc in self.sysreg_ro_overrides:
-            value = self.sysreg_ro_overrides[enc]
-            if iss.DIR == MSR_DIR.READ:
-                self.log(f"Virtual: mrs x{iss.Rt}, {name} = {value:x}")
-                if iss.Rt != 31:
-                    ctx.regs[iss.Rt] = value
-            else:
-                if iss.Rt != 31:
-                    value = ctx.regs[iss.Rt]
-                self.log(f"Skip: msr {name}, x{iss.Rt} = {value:x}")
         elif enc in shadow:
             if iss.DIR == MSR_DIR.READ:
                 value = self.sysreg[self.ctx.cpu_id].setdefault(enc, 0)
@@ -789,10 +772,6 @@ class HV(Reloadable):
 
     def handle_hvc(self, ctx):
         idx = ctx.esr.ISS
-        if self.sptm_symbols is not None and (
-            idx <= 4 or 0x1c0 <= idx < 0x280 or 0x400 <= idx < 0xac0
-        ):
-            return False
         if idx == 0:
             return False
 
@@ -1003,7 +982,6 @@ class HV(Reloadable):
 
         handled = False
         user_interrupt = False
-        xnu_panic = False
 
         try:
             if reason == START.EXCEPTION_LOWER:
@@ -1020,18 +998,6 @@ class HV(Reloadable):
                 elif code == HV_EVENT.USER_INTERRUPT:
                     handled = True
                     user_interrupt = True
-                elif code == HV_EVENT.XNU_PANIC:
-                    handled = True
-                    xnu_panic = True
-                    owner = domain = None
-                    if self.sptm_panic_state_pa:
-                        state = self.iface.readmem(self.sptm_panic_state_pa, 16)
-                        owner = struct.unpack_from("<H", state, 8)[0]
-                        domain = struct.unpack_from("<I", state, 12)[0]
-                    self.log(
-                        f"XNU panic suspended in EL2 "
-                        f"(owner={owner}, domain={domain})"
-                    )
         except Exception as e:
             self.log(f"Python exception while handling guest exception:")
             traceback.print_exc()
@@ -1046,29 +1012,13 @@ class HV(Reloadable):
             self.update_pac_mask()
             self.u.print_context(ctx, self.is_fault, sym=self.get_sym)
 
-        if self._sigint_pending or not handled or user_interrupt or xnu_panic:
+        if self._sigint_pending or not handled or user_interrupt:
             self._sigint_pending = False
 
             signal.signal(signal.SIGINT, self.default_sigint)
-            if xnu_panic:
-                self.report_xnu_panic()
-                ret = None
-                while ret is None:
-                    ret = self.run_shell(
-                        "XNU panic suspended. Inspect with context(), bt(), "
-                        "decode_panic_call(), and cpu(). Use cont() to resume "
-                        "XNU explicitly or hv.exit() to request guest exit.",
-                        "XNU panic remains suspended",
-                    )
-                    if ret is None:
-                        self.log(
-                            "XNU panic remains suspended; use cont() or "
-                            "hv.exit() explicitly"
-                        )
-            else:
-                ret = self.run_shell(
-                    "Entering hypervisor shell", "Returning from exception"
-                )
+            ret = self.run_shell(
+                "Entering hypervisor shell", "Returning from exception"
+            )
             signal.signal(signal.SIGINT, self._handle_sigint)
 
             if ret is None:
@@ -1332,42 +1282,7 @@ class HV(Reloadable):
         xnutools.decode_debugger_state(self.u, self.ctx)
 
     def decode_panic_call(self):
-        if (
-            self.exc_reason == START.HV
-            and self.exc_code == HV_EVENT.XNU_PANIC
-            and not self.ctx.regs[0]
-        ):
-            # The panic wrapper moves the format string and va_list to x2/x3.
-            xnutools.decode_panic(self.u, self.ctx.regs[2], self.ctx.regs[3])
-        else:
-            xnutools.decode_panic_call(self.u, self.ctx)
-
-    def report_xnu_panic(self):
-        """Best-effort panic report which must never block the debug shell."""
-        self.log("Panic! Trying to decode panic...")
-
-        try:
-            self.log(
-                f"Panic context: ELR={self.addr(self.ctx.elr)} "
-                f"LR={self.addr(self.ctx.regs[30])}"
-            )
-        except Exception:
-            self.log(
-                f"Panic context: ELR=0x{self.ctx.elr:x} "
-                f"LR=0x{self.ctx.regs[30]:x} (symbolization failed)"
-            )
-
-        try:
-            self.decode_panic_call()
-        except Exception:
-            self.log("Error decoding panic string:")
-            traceback.print_exc()
-
-        try:
-            self.bt()
-        except Exception:
-            self.log("Error decoding panic backtrace:")
-            traceback.print_exc()
+        xnutools.decode_panic_call(self.u, self.ctx)
 
     def context(self):
         f = f" (orig: #{self.exc_orig_cpu})" if self.ctx.cpu_id != self.exc_orig_cpu else ""
@@ -1498,7 +1413,6 @@ class HV(Reloadable):
         self.iface.set_handler(START.HV, HV_EVENT.CPU_SWITCH, self.handle_exception)
         self.iface.set_handler(START.HV, HV_EVENT.VIRTIO, self.handle_virtio)
         self.iface.set_handler(START.HV, HV_EVENT.PANIC, self.handle_bark)
-        self.iface.set_handler(START.HV, HV_EVENT.XNU_PANIC, self.handle_exception)
         self.iface.set_event_handler(EVENT.MMIOTRACE, self.handle_mmiotrace)
         self.iface.set_event_handler(EVENT.IRQTRACE, self.handle_irqtrace)
 
@@ -1529,9 +1443,6 @@ class HV(Reloadable):
         if not self.novm:
             #hacr.TRAP_CPU_EXT = 1
             #hacr.TRAP_SPRR = 1
-            # Route raw-mode GXF save/restore accesses to the target-side shadows.
-            if self.u.cpu_features.m4_locked_sysregs:
-                hacr.TRAP_GXF = 1
             hacr.TRAP_CTRR = 1
             hacr.TRAP_EHID = 1
             hacr.TRAP_HID = 1
@@ -2053,186 +1964,12 @@ class HV(Reloadable):
             print("Done.")
             return a.tobytes()
 
-        def load_hook_m4(data, segname, size, fileoff, dest):
-            if segname not in ("__TEXT_EXEC", "__TEXT_BOOT_EXEC"):
-                return data
-
-            nop = 0xd503201f
-            print(f"Patching segment {segname}...")
-
-            a = array.array("I", data)
-            seg_vmaddr = macho.vmin + dest
-
-            # genter -> HVC to allow us to catch SPTM entry calls
-            p = 0
-            while (p := data.find(b"\x20\x00", p)) != -1:
-                if (p & 3) != 2:
-                    p += 1
-                    continue
-                opcode = a[p // 4]
-                if opcode == 0x00201420:
-                    # The dispatch ABI is entirely carried in x16.
-                    a[p // 4] = self.hvc(0)
-                elif opcode == 0x00201424:
-                    # genter #SPTM_GENTER_XNU_PANIC_BEGIN
-                    a[p // 4] = self.hvc(4)
-                p += 4
-
-            hvc_sysregs = {}
-
-            def sysreg_opcode(read, op0, op1, crn, crm, op2):
-                opcode = 0xd5300000 if read else 0xd5100000
-                return (
-                    opcode
-                    | (op0 << 19)
-                    | (op1 << 16)
-                    | (crn << 12)
-                    | (crm << 8)
-                    | (op2 << 5)
-                )
-
-            # Route locked PMCR0 accesses through the target-side model.
-            if self.u.cpu_features.m4_locked_sysregs:
-                hvc_sysregs.update({
-                    0xd519f000: 0x380,
-                    0xd539f000: 0x3c0,
-                })
-            # These CLPC sysregs are undefined at EL1 when Apple sysregs are locked.
-            # Lower counter reads to CNTPCT and route other accesses to EL2.
-            clpc_regs = [
-                (3, 7, 15, 0, 3),   # CORE_PERF0
-                (3, 7, 15, 1, 3),   # CORE_PERF_ENABLE0
-                (3, 7, 15, 2, 3),   # CORE_PERF1
-                (3, 7, 15, 3, 3),   # CORE_PERF_ENABLE1
-                (3, 7, 15, 4, 3),   # CORE_PERF2
-                (3, 7, 15, 5, 3),   # CORE_PERF_ENABLE2
-                (3, 7, 15, 6, 3),   # CORE_PERF3
-                (3, 7, 15, 7, 3),   # CORE_PERF_ENABLE3
-                (3, 7, 15, 8, 3),   # CORE_PERF4
-                (3, 7, 15, 9, 3),   # CORE_PERF_ENABLE4
-                (3, 7, 15, 10, 3),  # CORE_PERF5
-                (3, 7, 15, 11, 3),  # CORE_PERF_ENABLE5
-                (3, 7, 15, 12, 3),  # CORE_PERF6
-                (3, 7, 15, 13, 3),  # CORE_PERF_ENABLE6
-                (3, 7, 15, 14, 3),  # CORE_PERF7
-                (3, 7, 15, 15, 3),  # CORE_PERF_ENABLE7
-                (3, 7, 15, 5, 0),   # CORE_PERF_CTRL2
-                (3, 1, 15, 8, 3),   # CORE_ACC0
-                (3, 1, 15, 9, 3),   # CORE_ACC1
-                (3, 1, 15, 10, 3),  # CORE_ACC2
-                (3, 1, 15, 11, 3),  # CORE_ACC3
-                (3, 1, 15, 12, 3),  # CORE_ACC4
-                (3, 1, 15, 0, 3),   # MEM_STALL_CFG0
-                (3, 1, 15, 1, 3),   # MEM_STALL_CFG1
-                (3, 1, 15, 2, 3),   # MEM_STALL_CFG2
-            ]
-            clpc_counter_sysregs = set()
-            for reg_index, encoding in enumerate(clpc_regs):
-                for is_read in (False, True):
-                    is_counter = (
-                        (reg_index < 16 and not (reg_index & 1)) or
-                        17 <= reg_index <= 21
-                    )
-                    if is_read and is_counter:
-                        clpc_counter_sysregs.add(
-                            sysreg_opcode(True, *encoding)
-                        )
-                        continue
-                    operation = reg_index * 2 + int(is_read)
-                    hvc_sysregs[sysreg_opcode(is_read, *encoding)] = (
-                        0x400 + (operation << 5)
-                    )
-
-            hvc_sysregs.update({
-                0xd53ef1a0: 0x1c0,  # mrs SPRR_PERM_EL0
-                0xd51ef1a0: 0x1e0,  # msr SPRR_PERM_EL0
-                0xd53ef1c0: 0x200,  # mrs SPRR_PERM_EL1
-                0xd51ef1c0: 0x220,  # msr SPRR_PERM_EL1
-            })
-
-            # Route undefined ObjC breakpoint registers through the C shadows.
-            hvc_sysregs.update({
-                0xd51ef080: 0xa40,  # msr S3_6_C15_C0_4
-                0xd53ef080: 0xa60,  # mrs S3_6_C15_C0_4
-                0xd51ef0a0: 0xa80,  # msr S3_6_C15_C0_5
-                0xd53ef0a0: 0xaa0,  # mrs S3_6_C15_C0_5
-            })
-
-            # NOP writes to guarded impdef and SME control registers.
-            nop_msr = [
-                0xd51cf100,   # msr KERNKEYLO_EL1   (s3_4_c15_c1_0)
-                0xd51cf120,   # msr KERNKEYHI_EL1   (s3_4_c15_c1_1)
-                0xd51cfdc0,   # msr s3_4_c15_c13_6  (Apple PAC key)
-                0xd51cfde0,   # msr s3_4_c15_c13_7  (Apple PAC key)
-                0xd519f1a0,   # msr AGTCNTRDIR_EL1  (s3_1_c15_c1_5)
-                0xd51cfec0,   # msr AGTCNTRDIR_EL12 (s3_4_c15_c14_6)
-                0xd51cf180,   # msr AMX_CTL_EL1     (s3_4_c15_c1_4)
-                0xd519f740,   # msr alternate PMCR1 (s3_1_c15_c7_2)
-                0xd51c12a0,   # msr SMPRIMAP_EL2    (s3_4_c1_c2_5)
-                0xd51cfc00,   # msr guarded c12 state (s3_4_c15_c12_0)
-                0xd519fd80,   # msr Apple physical timer ctl (s3_1_c15_c13_4)
-                0xd51df1c0,   # msr guarded impdef (s3_5_c15_c1_6)
-                0xd51df2c0,   # msr WATCHDOGDIAG0 (s3_5_c15_c2_6)
-                0xd51cffc0,   # msr JCTL_EL0       (s3_4_c15_c15_6)
-                0xd51ef300,   # msr SPRR_UMPRR_EL1 (s3_6_c15_c3_0)
-            ]
-            for word_index, instruction in enumerate(a):
-                opcode = instruction & ~0x1f
-                if opcode in clpc_counter_sysregs:
-                    rt = instruction & 0x1f
-                    a[word_index] = (
-                        sysreg_opcode(True, 3, 3, 14, 0, 1) | rt
-                    )
-                    continue
-                if opcode == 0xd53ef300:
-                    # Avoid an EL2 round trip for each page-policy read.
-                    rt = instruction & 0x1f
-                    a[word_index] = 0xaa1f03e0 | rt  # mov xRt, xzr
-                    continue
-                if opcode in hvc_sysregs:
-                    rt = instruction & 0x1f
-                    a[word_index] = self.hvc(hvc_sysregs[opcode] | rt)
-                    continue
-                if opcode in nop_msr:
-                    a[word_index] = nop
-
-            print("Done.")
-            return a.tobytes()
-
         chip_id = self.u.adt["/chosen"].chip_id
         if chip_id in (0x8122, 0x6030, 0x6031, 0x6032, 0x6034):
             image = macho.prepare_image(load_hook_m3, verbose=self.verbose)
-        elif self.u.cpu_features.m4_locked_sysregs:
-            image = macho.prepare_image(load_hook_m4, verbose=self.verbose)
         else:
             image = macho.prepare_image(verbose=self.verbose)
         self.load_raw(image, entryoffset=(macho.entry - macho.vmin), use_xnu_symbols=self.xnu_mode and symfile is not None, vmin=macho.vmin)
-
-        if self.u.cpu_features.m4_locked_sysregs:
-            writable_segments = [
-                cmd.args for cmd in macho.get_cmds(MachOLoadCmdType.SEGMENT_64)
-                if cmd.args.initprot.PROT_WRITE
-            ]
-            if not writable_segments:
-                raise RuntimeError("Mach-O has no writable segment after its protected prefix")
-
-            writable_start = min(seg.vmaddr for seg in writable_segments)
-            ro_start = self.guest_base
-            ro_end = self.guest_base + writable_start - macho.vmin
-            if ro_end <= ro_start or (ro_start & 0xfff) or (ro_end & 0xfff):
-                raise RuntimeError(
-                    f"Guest AMCC read-only range is not page-aligned: "
-                    f"0x{ro_start:x}..0x{ro_end:x}"
-                )
-
-            self.sysreg_ro_overrides.update({
-                self.AMCC_RORGN_BEGIN: ro_start,
-                self.AMCC_RORGN_END: ro_end - 0x1000,
-            })
-            print(
-                f"Guest AMCC read-only range: 0x{ro_start:x}..0x{ro_end:x} "
-                "(virtualized)"
-            )
 
     @staticmethod
     def _der_read(data, off=0):
@@ -2319,252 +2056,6 @@ class HV(Reloadable):
             self.iface.writemem(self.guest_base + self.bootargs_off, BootArgs_r2.build(self.tba))
         elif self.tba.revision == 3:
             self.iface.writemem(self.guest_base + self.bootargs_off, BootArgs_r3.build(self.tba))
-
-    def _patch_cl4_code(self, code_bytes):
-        a = array.array("I", code_bytes)
-        nop = 0xd503201f
-
-        def sysreg_opcode(read, op0, op1, crn, crm, op2):
-            base = 0xd5300000 if read else 0xd5100000
-            return base | (op0 << 19) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5)
-
-        gl1_to_el1 = {}
-        gl1_pairs = [
-            ((3, 6, 15, 10, 1), (3, 0, 13, 0, 4)),  # TPIDR_GL1 -> TPIDR_EL1
-            ((3, 6, 15, 10, 2), (3, 0, 12, 0, 0)),  # VBAR_GL1  -> VBAR_EL1
-            ((3, 6, 15, 10, 3), (3, 0,  4, 0, 0)),  # SPSR_GL1  -> SPSR_EL1
-            ((3, 6, 15, 10, 5), (3, 0,  5, 2, 0)),  # ESR_GL1   -> ESR_EL1
-            ((3, 6, 15, 10, 6), (3, 0,  4, 0, 1)),  # ELR_GL1   -> ELR_EL1
-            ((3, 6, 15, 10, 7), (3, 0,  6, 0, 0)),  # FAR_GL1   -> FAR_EL1
-            ((3, 6, 15,  0, 1), (3, 0,  5, 1, 1)),  # AFSR1_GL1 -> AFSR1_EL1
-        ]
-        for gl1, el1 in gl1_pairs:
-            for is_read in (False, True):
-                gl1_to_el1[sysreg_opcode(is_read, *gl1)] = sysreg_opcode(is_read, *el1)
-
-        aspsr_rd = sysreg_opcode(True,  3, 6, 15, 10, 4)
-        aspsr_wr = sysreg_opcode(False, 3, 6, 15, 10, 4)
-
-        hvc_sysregs = {
-            0xd53ef1a0: 0x1c0,  # mrs SPRR_PERM_EL0
-            0xd51ef1a0: 0x1e0,  # msr SPRR_PERM_EL0
-            0xd53ef1c0: 0x200,  # mrs SPRR_PERM_EL1
-            0xd51ef1c0: 0x220,  # msr SPRR_PERM_EL1
-        }
-
-        nop_msr = {
-            0xd51cf100,   # msr KERNKEYLO_EL1   (s3_4_c15_c1_0)
-            0xd51cf120,   # msr KERNKEYHI_EL1   (s3_4_c15_c1_1)
-            0xd51cfdc0,   # msr s3_4_c15_c13_6  (Apple PAC key)
-            0xd51cfde0,   # msr s3_4_c15_c13_7  (Apple PAC key)
-            0xd519f1a0,   # msr AGTCNTRDIR_EL1  (s3_1_c15_c1_5)
-            0xd51cfec0,   # msr AGTCNTRDIR_EL12 (s3_4_c15_c14_6)
-            0xd51cf180,   # msr AMX_CTL_EL1     (s3_4_c15_c1_4)
-            0xd519f740,   # msr alternate PMCR1 (s3_1_c15_c7_2)
-            0xd51c12a0,   # msr SMPRIMAP_EL2    (s3_4_c1_c2_5)
-            0xd51cfc00,   # msr guarded c12 state (s3_4_c15_c12_0)
-            0xd519fd80,   # msr Apple physical timer ctl (s3_1_c15_c13_4)
-            0xd51df1c0,   # msr guarded impdef (s3_5_c15_c1_6)
-            0xd51df2c0,   # msr WATCHDOGDIAG0 (s3_5_c15_c2_6)
-            0xd51cffc0,   # msr JCTL_EL0       (s3_4_c15_c15_6)
-            0xd51ef300,   # msr SPRR_UMPRR_EL1 (s3_6_c15_c3_0)
-        }
-
-        stats = {"gl1": 0, "aspsr": 0, "genter": 0, "gexit": 0, "sprr": 0, "nop": 0}
-        for i, insn in enumerate(a):
-            if (insn & 0xfffffc00) == 0x00201400:
-                if insn == 0x00201400:
-                    a[i] = 0xd69f03e0  # gexit -> eret
-                    stats["gexit"] += 1
-                    continue
-                if (insn & 0xfffffc20) == 0x00201420:
-                    imm = insn & 0x1f
-                    a[i] = self.hvc(imm)
-                    stats["genter"] += 1
-                    continue
-            op = insn & ~0x1f
-            rt = insn & 0x1f
-            if op in gl1_to_el1:
-                a[i] = gl1_to_el1[op] | rt
-                stats["gl1"] += 1
-            elif op == aspsr_rd or op == 0xd53ef300:
-                a[i] = 0xaa1f03e0 | rt  # mov xRt, xzr
-                stats["aspsr"] += 1
-            elif op == aspsr_wr:
-                a[i] = nop
-                stats["aspsr"] += 1
-            elif op in hvc_sysregs:
-                a[i] = self.hvc(hvc_sysregs[op] | rt)
-                stats["sprr"] += 1
-            elif op in nop_msr:
-                a[i] = nop
-                stats["nop"] += 1
-
-        print(f"Patched cL4 kernel code: {stats}")
-        return a.tobytes()
-
-    def load_exclave(self, bundle_path, trustcache_path, catalog_path):
-        with open(bundle_path, "rb") as f:
-            raw = f.read()
-        if raw[8:12] in (b"BUND", b"DNUB"):
-            bundle = bytearray(raw)
-        else:
-            fourcc, payload = self._maybe_unwrap_im4p(raw)
-            if fourcc is None or payload[8:12] not in (b"BUND", b"DNUB"):
-                raise RuntimeError("Expected raw BUND or IM4P/IMG4 ExclaveCore bundle")
-            print(f"Unwrapped ExclaveCore bundle ({fourcc}, 0x{len(payload):x} bytes)")
-            bundle = bytearray(payload)
-
-        # Locate the Type-4 BUND DER configuration in the bundle.
-        marker = bundle.find(b"__MACHO__TEXTOFF")
-        if marker < 0:
-            raise RuntimeError("Could not find Type-4 BUND DER metadata in ExclaveCore bundle")
-        der_off = None
-        for cand in range(max(0, marker - 0x4000), marker):
-            if bundle[cand] == 0x30 and bundle[cand + 1] in (0x82, 0x83):
-                n = bundle[cand + 1] & 0x7f
-                l = int.from_bytes(bundle[cand + 2:cand + 2 + n], "big")
-                if cand + 2 + n + l > marker and cand + 2 + n + l <= len(bundle):
-                    der_off = cand
-                    break
-        if der_off is None:
-            raise RuntimeError("Could not locate DER sequence start in ExclaveCore bundle")
-
-        _, der_body, _ = self._der_read(bundle, der_off)
-        top_kids = self._der_children(der_body)
-        # Component entries are in the 5th sequence (index 4).
-        data_offs, le_offs, le_ends = [], [], []
-        kern_hdr_off = None
-        kern_text_sz = 0
-        for _, comp_body in self._der_children(top_kids[4][1]):
-            comp_kids = self._der_children(comp_body)
-            kv = {}
-            for _, pair_body in self._der_children(comp_kids[1][1]):
-                pk = self._der_children(pair_body)
-                k = pk[0][1].decode("ascii")
-                if pk[1][0] == 2:
-                    v = int.from_bytes(pk[1][1], "big")
-                else:
-                    v = pk[1][1].decode("ascii", errors="replace")
-                kv[k] = v
-            if kv.get("__COMPONENTNAME") == "kernel":
-                kern_hdr_off = kv["__MACHOHEADEROFF"]
-                kern_text_sz = kv["__MACHO__TEXTSZ"]
-            if "__MACHO__DATAOFF" in kv:
-                data_offs.append(kv["__MACHO__DATAOFF"])
-            if "__MACHO__LINKEDITOFF" in kv:
-                le_offs.append(kv["__MACHO__LINKEDITOFF"])
-                le_ends.append(kv["__MACHO__LINKEDITOFF"] + kv.get("__MACHO__LINKEDITSZ", 0))
-            if "__MACHO__PDATAOFF" in kv:
-                le_ends.append(kv["__MACHO__PDATAOFF"] + kv.get("__MACHO__PDATASZ", 0))
-
-        rx_off = 0
-        rw_off = min(data_offs)
-        le_off = min(le_offs)
-        ro_off = max(le_ends)
-        bund_end = align(len(bundle))
-        if len(bundle) < bund_end:
-            bundle.extend(b"\x00" * (bund_end - len(bundle)))
-
-        # Parse kernel Mach-O header to get CL4-virt and CL4-entry.
-        magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<8I", bundle, kern_hdr_off)
-        assert magic == 0xfeedfacf, f"Bad cL4 kernel Mach-O magic {magic:#x}"
-        pos = kern_hdr_off + 32
-        cl4_virt = None
-        cl4_entry = None
-        for _ in range(ncmds):
-            cmd, cmdsize = struct.unpack_from("<2I", bundle, pos)
-            if cmd == 0x19:
-                segname, vmaddr, vmsize = struct.unpack_from("<16s2Q", bundle, pos + 8)
-                if segname.startswith(b"__TEXT\x00"):
-                    cl4_virt = vmaddr
-            elif cmd == 0x05:
-                regs = struct.unpack_from("<33Q", bundle, pos + 16)
-                cl4_entry = regs[32]
-            pos += cmdsize
-        assert cl4_virt is not None and cl4_entry is not None
-
-        # Patch cL4 kernel executable code (*_GL1 -> *_EL1, genter -> hvc, gexit -> eret).
-        bundle[0:kern_text_sz] = self._patch_cl4_code(bytes(bundle[0:kern_text_sz]))
-
-        cursor = align(self.tba.top_of_kernel_data)
-        bund_pa = cursor
-        cursor += bund_end
-        dummy_pa = cursor
-        cursor += 0x4000
-
-        print(f"Loading ExclaveCore bundle at 0x{bund_pa:x} (0x{bund_end:x} bytes)...")
-        print(f"  CL4-rx: 0x{bund_pa + rx_off:x} (0x{rw_off - rx_off:x})")
-        print(f"  CL4-rw: 0x{bund_pa + rw_off:x} (0x{le_off - rw_off:x})")
-        print(f"  CL4-le: 0x{bund_pa + le_off:x} (0x{ro_off - le_off:x})")
-        print(f"  CL4-ro: 0x{bund_pa + ro_off:x} (0x{bund_end - ro_off:x})")
-        print(f"  CL4-virt: 0x{cl4_virt:x}, CL4-entry: 0x{cl4_entry:x}, CL4-dummypage: 0x{dummy_pa:x}")
-
-        self.u.compressed_writemem(bund_pa, bytes(bundle), True)
-        self.p.dc_cvau(bund_pa, bund_end)
-        self.p.ic_ivau(bund_pa, bund_end)
-        self.p.memset8(dummy_pa, 0, 0x4000)
-
-        mm = self.adt["chosen"]["memory-map"]
-        def set_mm_region(name, addr, size):
-            mm._properties[name] = struct.pack("<2Q", addr, size)
-            mm._types.pop(name, None)
-
-        set_mm_region("CL4-rx", bund_pa + rx_off, rw_off - rx_off)
-        set_mm_region("CL4-rw", bund_pa + rw_off, le_off - rw_off)
-        set_mm_region("CL4-le", bund_pa + le_off, ro_off - le_off)
-        set_mm_region("CL4-ro", bund_pa + ro_off, bund_end - ro_off)
-        set_mm_region("CL4-entry", cl4_entry, 0)
-        set_mm_region("CL4-virt", cl4_virt, 0)
-        set_mm_region("CL4-dummypage", dummy_pa, 0x4000)
-
-        # Populate /chosen/exclave-memory-map, /chosen/exclave-misc, and entropy.
-        chosen = self.adt["chosen"]
-        if "cl4-entropy" not in chosen._properties:
-            chosen._properties["cl4-entropy"] = secrets.token_bytes(0xc0)
-            chosen._types.pop("cl4-entropy", None)
-        if "exclaves-enabled" not in self.adt["product"]._properties:
-            self.adt["product"]._properties["exclaves-enabled"] = struct.pack("<I", 1)
-            self.adt["product"]._types.pop("exclaves-enabled", None)
-
-        try:
-            emm = chosen["exclave-memory-map"]
-        except KeyError:
-            emm = ADTNode(path="/chosen/", parent=chosen)
-            emm._properties["name"] = "exclave-memory-map"
-            chosen._children.append(emm)
-
-        for child_name, path in (
-            ("ExclaveOSIntegrityCatalog", catalog_path),
-            ("ExclaveOSTrustCache", trustcache_path),
-        ):
-            if not path:
-                continue
-            with open(path, "rb") as f:
-                raw_file = f.read()
-            fourcc, payload = self._maybe_unwrap_im4p(raw_file)
-            pa = cursor
-            cursor += align(len(payload))
-            tag_desc = f" ({fourcc})" if fourcc else ""
-            print(f"Loading {child_name}{tag_desc} at 0x{pa:x} (0x{len(payload):x} bytes)...")
-            self.u.compressed_writemem(pa, payload, True)
-            child = ADTNode(path="/chosen/exclave-memory-map/", parent=emm)
-            child._properties["name"] = child_name
-            child._properties["range"] = struct.pack("<2Q", pa, len(payload))
-            child._properties["flags"] = struct.pack("<I", 0)
-            emm._children.append(child)
-
-        try:
-            emisc = chosen["exclave-misc"]
-        except KeyError:
-            emisc = ADTNode(path="/chosen/", parent=chosen)
-            emisc._properties["name"] = "exclave-misc"
-            chosen._children.append(emisc)
-        emisc._properties["bootargstring"] = self.tba.cmdline.encode("ascii") + b"\x00"
-        emisc._types.pop("bootargstring", None)
-
-        self.tba.top_of_kernel_data = cursor
-        self._write_bootargs()
 
     def populate_manifest_love(self):
         try:
@@ -2660,11 +2151,6 @@ class HV(Reloadable):
         print(f"Uploading ADT (0x{len(adt_blob):x} bytes)...")
         assert len(adt_blob) <= align(self.u.ba.devtree_size)
         self.iface.writemem(self.adt_base, adt_blob)
-
-        if self.sptm_symbols is not None:
-            self.sptm_panic_state_pa = self.p.hv_sptm_init(
-                self.adt_base, *self.sptm_symbols
-            )
 
         print("Improving logo...")
         self.p.fb_improve_logo()
