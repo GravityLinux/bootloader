@@ -5,6 +5,7 @@
 
 #include "exception.h"
 #include "iodev.h"
+#include "smp.h"
 #include "types.h"
 #include "uartproxy.h"
 
@@ -77,7 +78,10 @@ void hv_map_virtio(u64 base, struct virtio_conf *conf);
 void virtio_put_buffer(u64 base, int qu, u32 id, u32 len);
 
 /* Exceptions */
+void hv_get_context(struct exc_info *ctx);
 void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type, void *extra);
+void hv_exc_sync(struct exc_info *ctx, u64 *aspsr);
+void hv_update_fiq(void);
 void hv_set_time_stealing(bool enabled, bool reset);
 void hv_apply_time_stealing_offset(void);
 void hv_add_time(s64 time);
@@ -110,6 +114,13 @@ u64 hv_get_afsr1(void);
 void hv_set_elr(u64 val);
 
 /* HV main */
+extern bool hv_should_exit[MAX_CPUS];
+extern bool hv_started_cpus[MAX_CPUS];
+extern u64 hv_cpus_in_guest;
+extern int hv_pinned_cpu;
+extern int hv_want_cpu;
+
+void hv_config_sme(bool verbose);
 void hv_init(void);
 void hv_start(void *entry, u64 regs[4]);
 void hv_start_secondary(int cpu, void *entry, u64 regs[4]);

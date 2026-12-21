@@ -10,6 +10,7 @@
 #include "gxf.h"
 #include "heapblock.h"
 #include "hv.h"
+#include "hv_sptm.h"
 #include "iodev.h"
 #include "kboot.h"
 #include "malloc.h"
@@ -542,6 +543,16 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             break;
         case P_HV_ADD_TIME:
             hv_add_time(request->args[0]);
+            break;
+        case P_HV_SPTM_INIT:
+            reply->retval = hv_sptm_init(request->args[0] != 0);
+            break;
+        case P_HV_SPTM_SEED_CTRR:
+            hv_sptm_seed_ctrr(request->args[0], request->args[1], request->args[2],
+                              request->args[3]);
+            break;
+        case P_HV_SPTM_STATS:
+            hv_sptm_dump_stats(request->args[0]);
             break;
         case P_FB_INIT:
             fb_init(request->args[0]);

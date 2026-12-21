@@ -16,14 +16,22 @@ void _gxf_init(void *gl2_stack, void *gl1_stack);
 u8 *gl1_stack[MAX_CPUS];
 u8 *gl2_stack[MAX_CPUS];
 
-void gxf_init(void)
+void gxf_alloc_stacks(int cpu)
 {
-    int cpu = smp_id();
+    if (cpu < 0 || cpu >= MAX_CPUS)
+        return;
 
     if (!gl2_stack[cpu])
         gl2_stack[cpu] = memalign(0x4000, GL_STACK_SIZE);
     if (in_el2() && !gl1_stack[cpu])
         gl1_stack[cpu] = memalign(0x4000, GL_STACK_SIZE);
+}
+
+void gxf_init(void)
+{
+    int cpu = smp_id();
+
+    gxf_alloc_stacks(cpu);
 
     _gxf_init(gl2_stack[cpu] + GL_STACK_SIZE,
               gl1_stack[cpu] ? gl1_stack[cpu] + GL_STACK_SIZE : NULL);

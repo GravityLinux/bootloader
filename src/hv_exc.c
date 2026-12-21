@@ -4,6 +4,7 @@
 #include "assert.h"
 #include "cpu_regs.h"
 #include "exception.h"
+#include "hv_sptm.h"
 #include "smp.h"
 #include "soc.h"
 #include "string.h"
@@ -178,7 +179,7 @@ void hv_add_time(s64 time)
     stolen_time -= (u64)time;
 }
 
-static void hv_update_fiq(void)
+void hv_update_fiq(void)
 {
     u64 hcr = mrs(HCR_EL2);
     bool fiq_pending = false;
@@ -198,6 +199,34 @@ static void hv_update_fiq(void)
     }
 
     fiq_pending |= PERCPU(ipi_pending) || PERCPU(pmc_pending);
+
+    /*
+     * On Apple Silicon with FEAT_NV (M4+ SPTM mode), VM_TMR_FIQ_ENA_EL2 exposes
+     * extra timer FIQ enable bits (BIT(2), BIT(3)) beyond ENA_V/ENA_P.
+     * Probe whether either bit is actively asserting physical FIQ (ISR_EL1.F):
+     * if so, mask that bit (preventing a physical FIQ storm) and inject a
+     * virtual FIQ via HCR_EL2.VF; once the guest clears the timer, re-enable it.
+     */
+    if (hv_sptm_active()) {
+        u64 orig_ena = mrs(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2);
+        u64 ena_lo = orig_ena & (VM_TMR_FIQ_ENA_ENA_V | VM_TMR_FIQ_ENA_ENA_P);
+        u64 ena_hi = orig_ena & (BIT(2) | BIT(3));
+        msr(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, 0);
+        sysop("isb");
+        bool base_fiq = (mrs(ISR_EL1) & BIT(6)) != 0;
+        if (!base_fiq) {
+            ena_hi = 0;
+            for (u64 bit = BIT(2); bit <= BIT(3); bit <<= 1) {
+                msr(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, bit);
+                sysop("isb");
+                if (mrs(ISR_EL1) & BIT(6))
+                    fiq_pending = true;
+                else
+                    ena_hi |= bit;
+            }
+        }
+        msr(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, ena_lo | ena_hi);
+    }
 
     sysop("isb");
 
@@ -404,7 +433,7 @@ static bool hv_handle_msr(struct exc_info *ctx, u64 iss)
     return false;
 }
 
-static void hv_get_context(struct exc_info *ctx)
+void hv_get_context(struct exc_info *ctx)
 {
     ctx->spsr = hv_get_spsr();
     ctx->elr = hv_get_elr();
@@ -453,10 +482,23 @@ static void hv_exc_exit(struct exc_info *ctx)
     msr(SP_EL1, ctx->sp[1]);
 }
 
-void hv_exc_sync(struct exc_info *ctx)
+void hv_exc_sync(struct exc_info *ctx, u64 *aspsr)
 {
     hv_wdt_breadcrumb('S');
     hv_get_context(ctx);
+
+    if (hv_sptm_active()) {
+        u64 el2_aspsr = 0;
+        if (hv_sptm_handle_sync(ctx, aspsr ? aspsr : &el2_aspsr)) {
+            hv_set_spsr(ctx->spsr);
+            hv_set_elr(ctx->elr);
+            msr(SP_EL0, ctx->sp[0]);
+            msr(SP_EL1, ctx->sp[1]);
+            hv_wdt_breadcrumb('s');
+            return;
+        }
+    }
+
     bool handled = false;
     u32 ec = FIELD_GET(ESR_EC, ctx->esr);
 
