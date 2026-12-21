@@ -229,7 +229,7 @@ bool sptm_sk_get_cold_el12(u64 *ttbr0, u64 *ttbr1, u64 *tcr, u64 *mair, u64 *ama
 void sptm_apply_sk_retype(u64 pa, u8 *entry, u8 old_type, u8 new_type, u64 sk_flags)
 {
     u8 old_state = entry[4];
-    u8 sh = !cpu_features->apple_sysregs_unlocked ? 2 : 3;
+    u8 sh = cpu_features->m4_locked_sysregs ? 2 : 3;
 
     /* Handle tagged ownership import/export with SK tag-storage refcount (+0x08). */
     if (old_type == sptm.ft.xnu_default && sptm_is_sk_cpu_type(new_type)) {

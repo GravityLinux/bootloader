@@ -765,10 +765,7 @@ class HV(Reloadable):
                 sys.stdout.flush()
                 if enc in xlate:
                     value = self.p.hv_translate(value, True, False)
-                call=None
-                if self.u.cpu_features.apple_sysregs_unlocked:
-                    call=self.p.gl2_call
-                self.u.msr(enc2, value, call=call)
+                self.u.msr(enc2, value, call=self.p.gl2_call)
                 self.log(f"Pass: msr {name}, x{iss.Rt} = {value:x} (OK) ({sysreg_name(enc2)})")
 
         ctx.elr += 4
@@ -1533,7 +1530,7 @@ class HV(Reloadable):
             #hacr.TRAP_CPU_EXT = 1
             #hacr.TRAP_SPRR = 1
             # Route raw-mode GXF save/restore accesses to the target-side shadows.
-            if not self.u.cpu_features.apple_sysregs_unlocked:
+            if self.u.cpu_features.m4_locked_sysregs:
                 hacr.TRAP_GXF = 1
             hacr.TRAP_CTRR = 1
             hacr.TRAP_EHID = 1
@@ -1553,16 +1550,15 @@ class HV(Reloadable):
         self.u.msr(MDCR_EL2, mdcr.value)
         self.u.msr(MDSCR_EL1, MDSCR(MDE=1).value)
 
-        if self.u.cpu_features.apple_sysregs_unlocked:
-            # Enable AMX
-            amx_ctl = AMX_CONFIG(self.u.mrs(AMX_CONFIG_EL1))
-            amx_ctl.EN_EL1 = 1
-            self.u.msr(AMX_CONFIG_EL1, amx_ctl.value)
+        # Enable AMX
+        amx_ctl = AMX_CONFIG(self.u.mrs(AMX_CONFIG_EL1))
+        amx_ctl.EN_EL1 = 1
+        self.u.msr(AMX_CONFIG_EL1, amx_ctl.value)
 
-            # Set guest AP keys
-            self.u.msr(VMKEYLO_EL2, 0x4E7672476F6E6147)
-            self.u.msr(VMKEYHI_EL2, 0x697665596F755570)
-            self.u.msr(APSTS_EL12, 1)
+        # Set guest AP keys
+        self.u.msr(VMKEYLO_EL2, 0x4E7672476F6E6147)
+        self.u.msr(VMKEYHI_EL2, 0x697665596F755570)
+        self.u.msr(APSTS_EL12, 1)
 
         self.map_vuart()
 
@@ -1701,7 +1697,7 @@ class HV(Reloadable):
             self.map_hook(pmgr0_start + cpu_start, 0x20, write=cpustart_wh)
             self.add_tracer(zone, "CPU_START", TraceMode.RESERVED)
 
-        if not self.u.cpu_features.apple_sysregs_unlocked:
+        if self.u.cpu_features.m4_locked_sysregs:
 
             def rvbar_rh(base, off, width):
                 ret = self.entry & ~0xfff | 1
@@ -1729,7 +1725,7 @@ class HV(Reloadable):
 
         if secondary_entry is not None:
             entry = secondary_entry
-        elif self.u.cpu_features.apple_sysregs_unlocked:
+        elif not self.u.cpu_features.m4_locked_sysregs:
             entry = self.p.read64(node.cpu_impl_reg[0]) & 0xfffffffffff
         else:
             entry = self.entry & ~0xfff
@@ -1951,7 +1947,7 @@ class HV(Reloadable):
         elif self.tba.revision == 3:
             self.iface.writemem(guest_base + self.bootargs_off, BootArgs_r3.build(self.tba))
 
-        if self.u.cpu_features.apple_sysregs_unlocked:
+        if not self.u.cpu_features.m4_locked_sysregs:
             print("Setting secondary CPU RVBARs...")
             rvbar = self.entry & ~0xfff
             for cpu in self.adt["cpus"]:
@@ -2096,7 +2092,7 @@ class HV(Reloadable):
                 )
 
             # Route locked PMCR0 accesses through the target-side model.
-            if not self.u.cpu_features.apple_sysregs_unlocked:
+            if self.u.cpu_features.m4_locked_sysregs:
                 hvc_sysregs.update({
                     0xd519f000: 0x380,
                     0xd539f000: 0x3c0,
@@ -2206,13 +2202,13 @@ class HV(Reloadable):
         chip_id = self.u.adt["/chosen"].chip_id
         if chip_id in (0x8122, 0x6030, 0x6031, 0x6032, 0x6034):
             image = macho.prepare_image(load_hook_m3, verbose=self.verbose)
-        elif not self.u.cpu_features.apple_sysregs_unlocked:
+        elif self.u.cpu_features.m4_locked_sysregs:
             image = macho.prepare_image(load_hook_m4, verbose=self.verbose)
         else:
             image = macho.prepare_image(verbose=self.verbose)
         self.load_raw(image, entryoffset=(macho.entry - macho.vmin), use_xnu_symbols=self.xnu_mode and symfile is not None, vmin=macho.vmin)
 
-        if not self.u.cpu_features.apple_sysregs_unlocked:
+        if self.u.cpu_features.m4_locked_sysregs:
             writable_segments = [
                 cmd.args for cmd in macho.get_cmds(MachOLoadCmdType.SEGMENT_64)
                 if cmd.args.initprot.PROT_WRITE
@@ -2676,12 +2672,11 @@ class HV(Reloadable):
         print("Shutting down framebuffer...")
         self.p.fb_shutdown(True)
 
-        if self.u.cpu_features.apple_sysregs_unlocked:
-            print("Enabling SPRR...")
-            self.u.msr(SPRR_CONFIG_EL1, 1)
+        print("Enabling SPRR...")
+        self.u.msr(SPRR_CONFIG_EL1, 1)
 
-            print("Enabling GXF...")
-            self.u.msr(GXF_CONFIG_EL1, 1)
+        print("Enabling GXF...")
+        self.u.msr(GXF_CONFIG_EL1, 1)
 
         entry = self.start_entry if self.start_entry is not None else self.entry
         args = self.start_args

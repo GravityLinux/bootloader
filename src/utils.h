@@ -502,7 +502,8 @@ struct midr_part_features {
     enum cpufeat_uncore_version uncore_version;
     bool disable_dc_mva;
     bool acc_cfg;
-    bool apple_sysregs_unlocked;
+    /* M4+/A18 Pro+ SoCs where iBoot locks RVBAR, CTRR-A, and (in raw boot) Apple sysregs. */
+    bool m4_locked_sysregs;
     bool workaround_cyclone_cache;
     bool nex_powergating;
     bool fast_ipi;
@@ -514,6 +515,8 @@ struct midr_part_features {
     bool sme_enabled;
     bool sapt;
     bool cyc_ovrd;
+    /* M4+ booted in nosptm Mach-O mode: SPRR/GXF/AGTCNTRDIR/L2C_ERR_STS unlocked and CTXR-D active. */
+    bool macho_unlocked;
 };
 
 extern bool is_mac;

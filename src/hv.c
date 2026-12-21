@@ -143,7 +143,7 @@ void hv_init(void)
               HCR_AMO | // Trap SError exceptions
               HCR_VM;   // Enable stage 2 translation
 
-    if (!cpu_features->apple_sysregs_unlocked)
+    if (cpu_features->m4_locked_sysregs)
         hcr |= HCR_TIDCP;
 
     if (FIELD_GET(GENMASK(11, 8), mrs(ID_AA64PFR1_EL1)) >= 2)
@@ -235,7 +235,7 @@ void hv_start(void *entry, u64 regs[4])
         hv_secondary_info.agt_cnt_rdir_el1 = mrs(SYS_IMP_APL_AGTCNTRDIR_EL1);
         hv_secondary_info.agt_cnt_rdir_el12 = mrs(SYS_IMP_APL_AGTCNTRDIR_EL12);
     }
-    if (!cpu_features->apple_sysregs_unlocked)
+    if (cpu_features->m4_locked_sysregs)
         hv_capture_guest_el12_state(&hv_secondary_info);
 
     hv_arm_tick(false);
@@ -283,7 +283,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
     // Give the guest this core's identity instead of stale firmware state.
     msr(VMPIDR_EL2, mrs(MPIDR_EL1));
 
-    if (cpu_features->apple_sysregs_unlocked)
+    if (supports_gxf())
         gxf_init();
 
     msr(VBAR_EL1, _hv_vectors_start);
@@ -296,21 +296,17 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
     msr(MDCR_EL2, info->mdcr);
     msr(MDSCR_EL1, info->mdscr);
 
-    if (cpu_features->apple_sysregs_unlocked) {
-        msr(SYS_IMP_APL_AMX_CTL_EL2, info->amx_ctl);
-        msr(SYS_IMP_APL_APVMKEYLO_EL2, info->apvmkeylo);
-        msr(SYS_IMP_APL_APVMKEYHI_EL2, info->apvmkeyhi);
-        msr(SYS_IMP_APL_APSTS_EL12, info->apsts);
-    }
+    msr(SYS_IMP_APL_AMX_CTL_EL2, info->amx_ctl);
+    msr(SYS_IMP_APL_APVMKEYLO_EL2, info->apvmkeylo);
+    msr(SYS_IMP_APL_APVMKEYHI_EL2, info->apvmkeyhi);
+    msr(SYS_IMP_APL_APSTS_EL12, info->apsts);
     msr(ACTLR_EL2, info->actlr_el2);
-    if (cpu_features->apple_sysregs_unlocked) {
-        if (cpu_features->actlr_el2)
-            msr(SYS_ACTLR_EL12, info->actlr_el1);
-        else
-            msr(SYS_IMP_APL_ACTLR_EL12, info->actlr_el1);
-    }
+    if (cpu_features->actlr_el2)
+        msr(SYS_ACTLR_EL12, info->actlr_el1);
+    else
+        msr(SYS_IMP_APL_ACTLR_EL12, info->actlr_el1);
     msr(CNTHCTL_EL2, info->cnthctl);
-    if (cpu_features->apple_sysregs_unlocked) {
+    if (supports_gxf()) {
         msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
         /* GXF_CONFIG is UNDEF unless SPRR is enabled */
         if (info->sprr_config & SPRR_CONFIG_EN)
@@ -321,7 +317,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
         msr(SYS_IMP_APL_AGTCNTRDIR_EL12, info->agt_cnt_rdir_el12);
     }
 
-    if (!cpu_features->apple_sysregs_unlocked)
+    if (cpu_features->m4_locked_sysregs)
         hv_restore_guest_el12_state(info);
 
     if (cpu_features->cyc_ovrd)
@@ -352,7 +348,7 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
 {
     sptm_boot_prepare_start(cpu, &entry, regs, true);
 
-    if (!cpu_features->apple_sysregs_unlocked) {
+    if (cpu_features->m4_locked_sysregs) {
         hv_capture_guest_el12_state(&hv_secondary_info);
         sptm_sk_get_cold_el12(&hv_secondary_info.guest_ttbr0, &hv_secondary_info.guest_ttbr1,
                               &hv_secondary_info.guest_tcr, &hv_secondary_info.guest_mair,

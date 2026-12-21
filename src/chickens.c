@@ -2,9 +2,12 @@
 
 #include "chickens.h"
 #include "cpu_regs.h"
+#include "exception.h"
 #include "midr.h"
 #include "uart.h"
 #include "utils.h"
+
+extern char _vectors_start[0];
 
 void init_s5l8960x_cyclone(int rev);
 void init_t7000_typhoon(int rev);
@@ -44,7 +47,6 @@ const struct midr_part_features features_a7 = {
     .disable_dc_mva = true,
     .acc_cfg = true,
     .cyc_ovrd = true,
-    .apple_sysregs_unlocked = true,
     .workaround_cyclone_cache = true,
     .sleep_mode = SLEEP_LEGACY,
 };
@@ -53,7 +55,6 @@ const struct midr_part_features features_a10 = {
     .disable_dc_mva = true,
     .acc_cfg = true,
     .cyc_ovrd = true,
-    .apple_sysregs_unlocked = true,
     .workaround_cyclone_cache = false,
     .sleep_mode = SLEEP_GLOBAL,
 };
@@ -62,7 +63,6 @@ const struct midr_part_features features_a11 = {
     .disable_dc_mva = true,
     .acc_cfg = true,
     .cyc_ovrd = true,
-    .apple_sysregs_unlocked = true,
     .sleep_mode = SLEEP_GLOBAL,
     .uncore_version = UNCORE_V1,
     .nex_powergating = true,
@@ -73,7 +73,6 @@ const struct midr_part_features features_m1 = {
     .disable_dc_mva = true,
     .acc_cfg = true,
     .cyc_ovrd = true,
-    .apple_sysregs_unlocked = true,
     .sleep_mode = SLEEP_GLOBAL,
     .uncore_version = UNCORE_V2,
     .nex_powergating = true,
@@ -87,7 +86,6 @@ const struct midr_part_features features_m2 = {
     .disable_dc_mva = true,
     .acc_cfg = true,
     .cyc_ovrd = true,
-    .apple_sysregs_unlocked = true,
     .sleep_mode = SLEEP_GLOBAL,
     .uncore_version = UNCORE_V2,
     .nex_powergating = true,
@@ -102,7 +100,6 @@ const struct midr_part_features features_m3 = {
     .disable_dc_mva = true,
     .acc_cfg = true,
     .cyc_ovrd = true,
-    .apple_sysregs_unlocked = true,
     .sleep_mode = SLEEP_GLOBAL,
     .uncore_version = UNCORE_V2,
     .nex_powergating = true,
@@ -114,9 +111,11 @@ const struct midr_part_features features_m3 = {
     .counter_redirect = true,
 };
 
-// XXX figure out what features are actually available on M4
+// M4+ defaults to raw-boot (Apple sysregs locked) until init_cpu() probes
+// whether nosptm Mach-O mode unlocked SPRR/GXF/AGTCNTRDIR/L2C_ERR_STS.
 const struct midr_part_features features_m4 = {
     .sleep_mode = SLEEP_NONE, // XXX probably new mode required
+    .m4_locked_sysregs = true,
     .fast_ipi = true,
     .siq_cfg = true,
     .actlr_el2 = true,
@@ -185,7 +184,34 @@ const struct midr_part_info midr_part_info_unknown = {
     .features = &features_unknown,
 };
 
-const struct midr_part_features *cpu_features = &features_unknown;
+static struct midr_part_features active_cpu_features = {
+    .sleep_mode = SLEEP_NONE,
+};
+
+const struct midr_part_features *cpu_features = &active_cpu_features;
+
+static bool probe_macho_unlocked(void)
+{
+    /*
+     * init_cpu() runs before exception_initialize(), so install the vector
+     * table before performing a guarded read of SPRR_CONFIG_EL1.
+     * active_cpu_features has m4_locked_sysregs = true and macho_unlocked = false,
+     * so exc_sync() will not write L2C_ERR_STS if the read traps.
+     */
+    if (in_el3())
+        msr(VBAR_EL3, _vectors_start);
+    else
+        msr(VBAR_EL1, _vectors_start);
+    sysop("isb");
+
+    exc_count = 0;
+    exc_guard = GUARD_SKIP | GUARD_SILENT;
+    (void)mrs(SYS_IMP_APL_SPRR_CONFIG_EL1);
+    sysop("isb");
+    exc_guard = GUARD_OFF;
+
+    return exc_count == 0;
+}
 
 void init_cpu(void)
 {
@@ -210,7 +236,20 @@ void init_cpu(void)
 
     printf("  CPU: %s\n", midr_part_info->name);
 
-    cpu_features = midr_part_info->features;
+    if (is_boot_cpu()) {
+        active_cpu_features = *midr_part_info->features;
+        if (active_cpu_features.m4_locked_sysregs) {
+            if (probe_macho_unlocked()) {
+                active_cpu_features.macho_unlocked = true;
+                active_cpu_features.mmu_sprr = true;
+                active_cpu_features.counter_redirect = true;
+                printf("  Boot mode: nosptm Mach-O (Apple sysregs unlocked)\n");
+            } else {
+                printf("  Boot mode: raw (Apple sysregs locked)\n");
+            }
+        }
+        cpu_features = &active_cpu_features;
+    }
 
     if (cpu_features->disable_dc_mva) {
         /* This is performed unconditionally on all cores (necessary?) */

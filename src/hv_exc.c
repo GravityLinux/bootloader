@@ -44,9 +44,6 @@ struct hv_pcpu_data {
     u64 impdef_c15_c0_5;
     u64 impdef_c12_0;
     u64 amx_ctx_el1;
-    u64 amx_ctl_el1;
-    u64 amx_state_t;
-    u64 apctl_el1;
     u64 gxf_config_el1;
     u64 gxf_entry_el1;
     u64 gxf_pabentry_el1;
@@ -110,7 +107,7 @@ static inline s64 hv_kernel_cntv_delta(void)
 
 void hv_rearm_soft_timer(void)
 {
-    if (cpu_features->apple_sysregs_unlocked || !PERCPU(kernel_cntv_valid))
+    if (!cpu_features->m4_locked_sysregs || !PERCPU(kernel_cntv_valid))
         return;
 
     u64 ctl = PERCPU(kernel_cntv_ctl) & (CNTx_CTL_ENABLE | CNTx_CTL_IMASK);
@@ -377,7 +374,7 @@ void hv_set_time_stealing(bool enabled, bool reset)
 void hv_apply_time_stealing_offset(void)
 {
     msr(CNTVOFF_EL2, stolen_time);
-    if (!cpu_features->apple_sysregs_unlocked)
+    if (cpu_features->m4_locked_sysregs)
         hv_rearm_soft_timer();
 }
 
@@ -393,7 +390,7 @@ void hv_add_time(s64 time)
     else
         stolen_time_kernel_cntv -= kernel_ticks;
 
-    if (!cpu_features->apple_sysregs_unlocked)
+    if (cpu_features->m4_locked_sysregs)
         hv_rearm_soft_timer();
 }
 
@@ -668,7 +665,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     u64 *regs = ctx->regs;
     regs[31] = 0;
 
-    if (!cpu_features->apple_sysregs_unlocked &&
+    if (cpu_features->m4_locked_sysregs &&
         hv_handle_gxf_shadow(ctx, reg, rt, is_read))
         return true;
 
@@ -742,18 +739,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             else
                 hv_sprr_perm_el0 = regs[rt];
             return true;
-        case SYSREG_ISS(SYS_IMP_APL_SPRR_PERM_EL1):
-            if (cpu_features->apple_sysregs_unlocked) {
-                if (is_read)
-                    regs[rt] = _mrs(sr_tkn(SYS_IMP_APL_SPRR_PERM_EL12));
-                else
-                    _msr(sr_tkn(SYS_IMP_APL_SPRR_PERM_EL12), regs[rt]);
-            } else if (is_read) {
-                regs[rt] = hv_sprr_perm_el1;
-            } else {
-                hv_sprr_perm_el1 = regs[rt];
-            }
-            return true;
+        SYSREG_MAP(SYS_IMP_APL_SPRR_PERM_EL1, SYS_IMP_APL_SPRR_PERM_EL12)
         case SYSREG_ISS(SYS_IMP_APL_SPRR_UMPRR_EL1):
             if (is_read)
                 regs[rt] = hv_sprr_umprr_el1 & 0xffffffff;
@@ -822,57 +808,19 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             return hv_handle_clpc_mem_stall_config(ctx, rt, is_read, 1);
         case SYSREG_ISS(SYS_IMP_APL_CLPC_MEM_STALL_CFG2):
             return hv_handle_clpc_mem_stall_config(ctx, rt, is_read, 2);
-        case SYSREG_ISS(SYS_IMP_APL_APCTL_EL1):
-            if (cpu_features->apple_sysregs_unlocked) {
-                if (is_read)
-                    regs[rt] = _mrs(sr_tkn(SYS_IMP_APL_APCTL_EL12));
-                else
-                    _msr(sr_tkn(SYS_IMP_APL_APCTL_EL12), regs[rt]);
-            } else if (is_read) {
-                regs[rt] = PERCPU(apctl_el1);
-            } else {
-                PERCPU(apctl_el1) = regs[rt];
-            }
-            return true;
+        SYSREG_MAP(SYS_IMP_APL_APCTL_EL1, SYS_IMP_APL_APCTL_EL12)
         case SYSREG_ISS(sys_reg(3, 5, 15, 1, 6)):
             if (is_read)
                 regs[rt] = mrs(s3_5_c15_c1_6);
             return true;
-         // Raw boot locks us out of AMX, fake it enough to boot XNU
-         // We'll tell userspace we don't have it once booted
         case SYSREG_ISS(SYS_IMP_APL_AMXIDR_EL1):
             if (!is_read)
                 return false;
-            if (cpu_features->apple_sysregs_unlocked)
-                regs[rt] = _mrs(sr_tkn(SYS_IMP_APL_AMXIDR_EL1));
-            else
-                regs[rt] = BIT(5); /* AMX v6 */
+            regs[rt] = _mrs(sr_tkn(SYS_IMP_APL_AMXIDR_EL1));
             return true;
         SYSREG_SHADOW(SYS_IMP_APL_AMX_CTX_EL1, PERCPU(amx_ctx_el1))
-        case SYSREG_ISS(SYS_IMP_APL_AMX_CTL_EL1):
-            if (cpu_features->apple_sysregs_unlocked) {
-                if (is_read)
-                    regs[rt] = _mrs(sr_tkn(SYS_IMP_APL_AMX_CTL_EL12));
-                else
-                    _msr(sr_tkn(SYS_IMP_APL_AMX_CTL_EL12), regs[rt]);
-            } else if (is_read) {
-                regs[rt] = PERCPU(amx_ctl_el1);
-            } else {
-                PERCPU(amx_ctl_el1) = regs[rt];
-            }
-            return true;
-        case SYSREG_ISS(SYS_IMP_APL_AMX_STATE_T):
-            if (cpu_features->apple_sysregs_unlocked) {
-                if (is_read)
-                    regs[rt] = _mrs(sr_tkn(SYS_IMP_APL_AMX_STATE_T));
-                else
-                    _msr(sr_tkn(SYS_IMP_APL_AMX_STATE_T), regs[rt]);
-            } else if (is_read) {
-                regs[rt] = PERCPU(amx_state_t);
-            } else {
-                PERCPU(amx_state_t) = regs[rt];
-            }
-            return true;
+        SYSREG_MAP(SYS_IMP_APL_AMX_CTL_EL1, SYS_IMP_APL_AMX_CTL_EL12)
+        SYSREG_PASS(SYS_IMP_APL_AMX_STATE_T)
         /* pass through PMU handling */
         SYSREG_PASS(SYS_IMP_APL_PMCR1)
         SYSREG_PASS(SYS_IMP_APL_PMCR2)
@@ -951,7 +899,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     }
 
     /* Locked-SoC extra CLPC/PMU registers under s3_7_c15_c*_*: handle locklessly. */
-    if (!cpu_features->apple_sysregs_unlocked && FIELD_GET(ESR_ISS_MSR_OP0, iss) == 3 &&
+    if (cpu_features->m4_locked_sysregs && FIELD_GET(ESR_ISS_MSR_OP0, iss) == 3 &&
         FIELD_GET(ESR_ISS_MSR_OP1, iss) == 7 && FIELD_GET(ESR_ISS_MSR_CRn, iss) == 15) {
         if (is_read)
             regs[rt] = 0;
