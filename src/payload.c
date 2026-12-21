@@ -29,6 +29,7 @@ static const u8 fdt_magic[] = {0xd0, 0x0d, 0xfe, 0xed};
 static const u8 kernel_magic[] = {'A', 'R', 'M', 0x64};          // at 0x38
 static const u8 cpio_magic[] = {'0', '7', '0', '7', '0'};        // '1' or '2' next
 static const u8 img4_magic[] = {0x16, 0x04, 'I', 'M', 'G', '4'}; // IA5String 'IMG4'
+static const u8 plist_magic[] = {'<', '?', 'x', 'm', 'l', ' '};  // __PRELINK_INFO XML plist
 static const u8 sig_magic[] = {'m', '1', 'n', '1', '_', 's', 'i', 'g'};
 static const u8 initramfs_magic[] = {
     'm', '1', 'n', '1', '_', 'i', 'n',
@@ -255,12 +256,13 @@ static void *load_one_payload(void *start, size_t size)
         printf("Found a m1n1 custom logo payload at %p, skipping 0x%lx bytes\n", p,
                sizeof(custom_logo_magic) + CUSTOM_LOGO_SIZE);
         return p + sizeof(custom_logo_magic) + CUSTOM_LOGO_SIZE;
-    } else if (check_var(&p)) {
-        return p;
-    } else if (!memcmp(p, empty, sizeof empty) ||
-               !memcmp(p + 0x05, img4_magic, sizeof img4_magic)) { // SEPFW after m1n1
+    } else if (!memcmp(p, empty, sizeof empty) || !memcmp(p, plist_magic, sizeof plist_magic) ||
+               !memcmp(p + 0x05, img4_magic,
+                       sizeof img4_magic)) { // SEPFW / __PRELINK_INFO after Graviton
         printf("No more payloads at %p\n", p);
         return NULL;
+    } else if (check_var(&p)) {
+        return p;
     } else {
         printf("Unknown payload at %p (magic: %02x%02x%02x%02x)\n", p, p[0], p[1], p[2], p[3]);
         return NULL;
