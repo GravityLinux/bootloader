@@ -515,7 +515,8 @@ CPUFeatures = Struct(
     "counter_redirect" / bool_,
     "sme_enabled" / bool_,
     "sapt" / bool_,
-    Padding(3),
+    "cyc_ovrd" / bool_,
+    Padding(2),
 )
 
 # Uses UartInterface.proxyreq() to send requests to M1N1 and process
