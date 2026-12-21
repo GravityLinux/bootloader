@@ -159,7 +159,8 @@ static bool usb_drd_device_disabled(u32 idx)
     if (offset < 0)
         return true;
 
-    return adt_getprop(adt, offset, "usb-device-disable", NULL) != NULL;
+    return adt_getprop(adt, offset, "usb-device-disable", NULL) != NULL &&
+           adt_getprop(adt, offset, "usb-restore-disable", NULL) != NULL;
 }
 
 int usb_phy_bringup(u32 idx)
