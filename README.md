@@ -36,7 +36,8 @@ $ sudo port select llvm llvm-mp-<version>
 $ make
 ```
 
-The output will be in `build/m1n1.bin`.
+The outputs will be in `build/m1n1.macho` (Mach-O image for M4+ 1TR boot) and
+`build/m1n1.bin` (raw image for M1–M3, Stage 2, and chainloading).
 
 ### Building using the container setup
 
