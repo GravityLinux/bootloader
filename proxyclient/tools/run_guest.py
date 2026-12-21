@@ -29,6 +29,18 @@ parser.add_argument('--strip-node', action="append", default=[], metavar='SUBSTR
 parser.add_argument('-r', '--raw', action="store_true")
 parser.add_argument('-E', '--entry-point', action="store", type=int, help="Entry point for the raw image", default=0x800)
 parser.add_argument('-a', '--append-payload', type=pathlib.Path, action="append", default=[])
+parser.add_argument('--sptm', type=pathlib.Path, default=None,
+                    help='SPTM Mach-O / IM4P / IMG4 image (required for Mach-O payloads on M4+).')
+parser.add_argument('--txm', type=pathlib.Path, default=None,
+                    help='Optional TXM Mach-O / IM4P / IMG4 image.')
+parser.add_argument('--exclave-bundle', type=pathlib.Path, default=None,
+                    help='ExclaveCore bundle (raw BUND or IM4P/IMG4).')
+parser.add_argument('--exclave-trustcache', type=pathlib.Path, default=None,
+                    help='ExclaveOS trust cache payload (raw or IM4P/IMG4).')
+parser.add_argument('--exclave-integrity-catalog', type=pathlib.Path, default=None,
+                    help='ExclaveOS integrity catalog payload (raw or IM4P/IMG4).')
+parser.add_argument('--trace-domains', action='store_true',
+                    help='Log vGL2 <-> vGL1 <-> vEL2 domain transitions on M4+.')
 parser.add_argument('-v', '--volume', type=volumespec, action='append',
                     help='Attach a 9P virtio device for file export to the guest. The argument is a host path to the '
                          'exported tree, joined by colon (\':\') with a tag under which the tree will be advertised '
@@ -36,6 +48,13 @@ parser.add_argument('-v', '--volume', type=volumespec, action='append',
 parser.add_argument('payload', type=pathlib.Path)
 parser.add_argument('boot_args', default=[], nargs="*")
 args = parser.parse_args()
+
+if args.raw and args.sptm is not None:
+    parser.error("--sptm cannot be used with --raw")
+
+if any((args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)) and not all(
+        (args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)):
+    parser.error("--exclave-bundle, --exclave-trustcache and --exclave-integrity-catalog must be used together")
 
 from graviton.proxy import *
 from graviton.proxyutils import *
@@ -51,6 +70,9 @@ p = GravitonProxy(iface, debug=False)
 bootstrap_port(iface, p)
 u = ProxyUtils(p, heap_size=128 * 1024 * 1024)
 
+if not args.raw and u.cpu_features.m4_locked_sysregs and args.sptm is None:
+    parser.error("--sptm is required to boot a Mach-O kernel on M4+ SoCs")
+
 # Setup counter redirect / AHCR_EL2 as expected by macOS for macho payloads
 if not args.raw:
     chip_id = u.adt["/chosen"].chip_id
@@ -61,6 +83,7 @@ if not args.raw:
 hv = HV(iface, p, u, verbose=args.verbose)
 
 hv.hook_exceptions = args.hook_exceptions
+hv.trace_domains = args.trace_domains
 
 hv.init()
 
@@ -91,6 +114,21 @@ if args.strip_node:
 if args.debug_xnu:
     hv.adt["chosen"].debug_enabled = 1
 
+# Strip exclave nodes when running M4+ macOS without an ExclaveCore bundle.
+if not args.raw and (u.cpu_features.m4_locked_sysregs or args.sptm is not None) and not args.exclave_bundle:
+    for name in ("/arm-io/exdisplaypipe", "/arm-io/exdisplaypipe-s-proxy",
+                 "/arm-io/dcp-exclave-ioreporting", "/arm-io/dcp-exclave-mailbox"):
+        try:
+            del hv.adt[name]
+        except KeyError:
+            pass
+    try:
+        nub = hv.adt["/arm-io/dcp/iop-dcp-nub"]
+        if getattr(nub, "routes", None) is not None:
+            del nub.routes
+    except KeyError:
+        pass
+
 if args.volume:
     for path, tag in args.volume:
         hv.attach_virtio(Virtio9PTransport(root=path, tag=tag))
@@ -119,10 +157,17 @@ if args.append_payload:
 if args.raw:
     hv.load_raw(payload.read(), args.entry_point)
 else:
-    hv.load_macho(payload, symfile=symfile)
-
-if not args.raw and u.cpu_features.locked_sysregs:
-    hv.populate_manifest_love()
+    exclave_paths = (
+        (args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)
+        if args.exclave_bundle else None
+    )
+    hv.load_macho(
+        payload,
+        symfile=symfile,
+        sptm=args.sptm,
+        txm=args.txm,
+        exclave=exclave_paths,
+    )
 
 PMU(u).reset_panic_counter()
 
@@ -148,4 +193,5 @@ hv.start()
 run_shell(hv.shell_locals, "Hypervisor exited. Entering shell.")
 
 p.smp_stop_secondaries(True)
-p.sleep(True)
+if not hv.sptm_mode:
+    p.sleep(True)

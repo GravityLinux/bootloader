@@ -12,6 +12,7 @@ from ..adt import load_adt, ADTNode
 from .. import xnutools, shell
 
 from .gdbserver import *
+from .sptm import install_amcc_ctrr_hooks, load_sptm_stack, seed_ctrr_shadows
 from .types import *
 from .virtutils import *
 from .virtio import *
@@ -121,6 +122,9 @@ class HV(Reloadable):
         self.show_timestamps = False
         self.virtio_devs = {}
         self.adt_alloc_size = 0
+        self.sptm_mode = False
+        self.trace_domains = False
+        self.guest_rvbars = {}
 
     def _reloadme(self):
         super()._reloadme()
@@ -1609,17 +1613,29 @@ class HV(Reloadable):
             self.add_tracer(zone, "CPU_START", TraceMode.RESERVED)
 
         if self.u.cpu_features.m4_locked_sysregs:
-
-            def rvbar_rh(base, off, width):
-                ret = self.entry & ~0xfff | 1
-                self.log(f"RVBAR R {base:x}+{off:x}:{width} -> 0x{ret:x}")
-                return ret
-
             for cpu in self.adt["cpus"]:
                 addr, _ = cpu.cpu_impl_reg
-                zone = irange(addr, 4)
-                self.map_hook(addr, 4, read=rvbar_rh)
-                self.add_tracer(zone, "RVBAR", TraceMode.RESERVED)
+                cpu_id = cpu.cpu_id
+
+                def mk_rvbar_hooks(cid):
+                    def rh(base, off, width):
+                        return self.guest_rvbars.get(cid, self.entry & ~0xfff) | 1
+
+                    def wh(base, off, data, width):
+                        if isinstance(data, list):
+                            data = data[0]
+                        self.guest_rvbars[cid] = data & ~0xfff
+                        self.log(f"RVBAR cpu{cid} <- 0x{data:x}")
+
+                    return rh, wh
+
+                rh, wh = mk_rvbar_hooks(cpu_id)
+                zone = irange(addr, 8)
+                self.map_hook(addr, 8, read=rh, write=wh)
+                self.add_tracer(zone, f"RVBAR_{cpu_id}", TraceMode.RESERVED)
+
+            if self.sptm_mode:
+                install_amcc_ctrr_hooks(self)
 
     def start_secondary(self, die, cluster, cpu):
         self.log(f"Starting guest secondary {die}:{cluster}:{cpu}")
@@ -1634,13 +1650,13 @@ class HV(Reloadable):
         secondary_entry = self.secondary_start_entry
         secondary_args = self.secondary_start_args
 
+        index = node.cpu_id
         if secondary_entry is not None:
             entry = secondary_entry
         elif not self.u.cpu_features.m4_locked_sysregs:
             entry = self.p.read64(node.cpu_impl_reg[0]) & 0xfffffffffff
         else:
-            entry = self.entry & ~0xfff
-        index = node.cpu_id
+            entry = self.guest_rvbars.get(index, self.entry & ~0xfff)
         self.log(f" CPU #{index}: RVBAR = {entry:#x}")
 
         self.sysreg[index] = {}
@@ -1773,7 +1789,7 @@ class HV(Reloadable):
 
         print(f"Total region size: 0x{image_size:x} bytes")
 
-        self.phys_base = phys_base = guest_base = self.u.heap_top
+        self.phys_base = phys_base = guest_base = align_up(self.u.heap_top, 32 << 20)
         self.ram_base = self.phys_base & ~0xffffffff
         self.ram_size = self.u.ba.mem_size_actual
         guest_base += 16 << 20 # ensure guest starts within a 16MB aligned region of mapped RAM
@@ -1873,9 +1889,18 @@ class HV(Reloadable):
         self.symbols = [(v, k) for k, v in self.macho.symbols.items()]
         self.symbols.sort()
 
-    def load_macho(self, data, symfile=None):
+    def load_macho(self, data, symfile=None, sptm=None, txm=None, exclave=None):
         if isinstance(data, str):
             data = open(data, "rb")
+
+        if self.u.cpu_features.m4_locked_sysregs or sptm is not None:
+            if sptm is None:
+                raise ValueError("SPTM image is required to boot a Mach-O kernel on M4+ SoCs")
+            if symfile is not None and isinstance(symfile, str):
+                symfile = open(symfile, "rb")
+            load_sptm_stack(self, data, sptm, txm_path=txm, exclave_paths=exclave, symfile=symfile)
+            self.populate_manifest_love()
+            return
 
         self.xnu_mode = True
 
@@ -2147,22 +2172,29 @@ class HV(Reloadable):
         print("Updating page tables...")
         self.pt_update()
 
+        if self.sptm_mode:
+            nv_mode = self.p.hv_sptm_init(1 if self.trace_domains else 0)
+            print(f"Initialized SPTM mode (nv_mode={nv_mode})")
+            seed_ctrr_shadows(self)
+
         adt_blob = self.adt.build()
         print(f"Uploading ADT (0x{len(adt_blob):x} bytes)...")
-        assert len(adt_blob) <= align(self.u.ba.devtree_size)
+        assert len(adt_blob) <= (self.adt_alloc_size or align(self.u.ba.devtree_size))
         self.iface.writemem(self.adt_base, adt_blob)
 
-        print("Improving logo...")
-        self.p.fb_improve_logo()
+        if not self.sptm_mode:
+            print("Improving logo...")
+            self.p.fb_improve_logo()
 
         print("Shutting down framebuffer...")
         self.p.fb_shutdown(True)
 
-        print("Enabling SPRR...")
-        self.u.msr(SPRR_CONFIG_EL1, 1)
+        if not self.sptm_mode:
+            print("Enabling SPRR...")
+            self.u.msr(SPRR_CONFIG_EL1, 1)
 
-        print("Enabling GXF...")
-        self.u.msr(GXF_CONFIG_EL1, 1)
+            print("Enabling GXF...")
+            self.u.msr(GXF_CONFIG_EL1, 1)
 
         entry = self.start_entry if self.start_entry is not None else self.entry
         args = self.start_args
@@ -2176,7 +2208,7 @@ class HV(Reloadable):
 
         set_sigquit_stackdump_handler()
 
-        if self.wdt_cpu is not None:
+        if not self.sptm_mode and self.wdt_cpu is not None:
             self.p.hv_wdt_start(self.wdt_cpu)
         # Does not return
 
