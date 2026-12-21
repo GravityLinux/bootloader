@@ -79,7 +79,7 @@ void smp_secondary_entry(void)
 
     while (1) {
         while (!(target = me->target)) {
-            if (wfe_mode) {
+            if (wfe_mode || !cpu_features->cyc_ovrd) {
                 sysop("wfe");
             } else {
                 deep_wfi();
@@ -490,7 +490,7 @@ void smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3)
     dc_civac_range(target, sizeof(*target));
     sysop("dsb sy");
 
-    if (wfe_mode)
+    if (wfe_mode || !cpu_features->cyc_ovrd)
         sysop("sev");
     else
         smp_send_ipi(cpu);

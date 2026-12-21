@@ -321,11 +321,11 @@ static int dt_set_chosen(void)
             bail("FDT: couldn't set random seed");
     }
 
-    if (!cpu_features->apple_sysregs_unlocked) {
+    if (!cpu_features->cyc_ovrd) {
         /*
-         * M4 and later lose architectural state in WFI and WFIT. Add the
-         * bootargs to prevent Linux from crashing in the idle loop and delay
-         * function.
+         * M4 and later lock CYC_OVRD and lose architectural state in WFI and
+         * WFIT. Add the bootargs to prevent Linux from crashing in the idle
+         * loop and delay function.
          */
         const char to_append[] = " idle=nop arm64.nowfxt";
         printf("FDT: appending to bootargs:%s\n", to_append);

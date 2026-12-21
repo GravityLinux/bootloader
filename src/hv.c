@@ -174,7 +174,7 @@ void hv_init(void)
     }
 
     // Set deep WFI back to defaults
-    if (cpu_features->apple_sysregs_unlocked)
+    if (cpu_features->cyc_ovrd)
         reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
 
     sysop("dsb ishst");
@@ -324,7 +324,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
     if (!cpu_features->apple_sysregs_unlocked)
         hv_restore_guest_el12_state(info);
 
-    if (cpu_features->apple_sysregs_unlocked)
+    if (cpu_features->cyc_ovrd)
         reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
 
     if (gxf_enabled())

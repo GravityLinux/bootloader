@@ -513,6 +513,7 @@ struct midr_part_features {
     bool counter_redirect;
     bool sme_enabled;
     bool sapt;
+    bool cyc_ovrd;
 };
 
 extern bool is_mac;
