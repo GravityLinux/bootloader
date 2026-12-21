@@ -340,7 +340,12 @@ void exc_sync(u64 *regs)
 
     switch (exc_guard & GUARD_TYPE_MASK) {
         case GUARD_SKIP:
-            elr += 4;
+            if (ec == ESR_EC_IABORT) {
+                regs[0] = 0xacce5515abad1dea;
+                elr = regs[30];
+            } else {
+                elr += 4;
+            }
             break;
         case GUARD_MARK:
             // Assuming this is a load or store, dest reg is in low bits
