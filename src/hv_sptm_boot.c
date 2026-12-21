@@ -717,7 +717,7 @@ u64 hv_sptm_init(u64 guest_adt, u64 cons_ops, u64 page_shift_const, u64 xnu_text
     context.empty_ttbr0_pa = sptm_boot_alloc_table(&context, 1);
     // Locked platforms need Outer-shareable aliases for cross-cluster stability.
     u64 data_leaf =
-        !cpu_features->apple_sysregs_unlocked ? SPTM_LEAF_DATA_OUTER : SPTM_LEAF_DATA;
+        cpu_features->m4_locked_sysregs ? SPTM_LEAF_DATA_OUTER : SPTM_LEAF_DATA;
     sptm_boot_map_page(&context, context.ttbr0_pa, 0, ttbr0_zero_page_pa, data_leaf);
     sptm_boot_map_range(&context, context.ttbr1_pa, context.kernel_vmin, context.kernel_pa,
                         ALIGN_UP(context.kernel_vmax - context.kernel_vmin, SPTM_PAGE_SIZE),

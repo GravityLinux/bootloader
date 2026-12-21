@@ -187,7 +187,7 @@ bool sptm_tag_papt_multipage(struct exc_info *ctx, bool tag)
     u64 options = tag ? ctx->regs[2] : 0;
     bool deferred = tag && (options & BIT(8));
     u8 attr = tag ? 4 : 0;
-    u8 sh = !cpu_features->apple_sysregs_unlocked ? 2 : 3;
+    u8 sh = cpu_features->m4_locked_sysregs ? 2 : 3;
 
     for (size_t index = 0; index < count; index++) {
         u64 pa = read64(array_pa + index * sizeof(u64)) & ~SPTM_PAGE_MASK;
@@ -485,7 +485,7 @@ bool sptm_update_disjoint_multipage(struct exc_info *ctx)
     u64 scratch = sptm_scratch_pa(ctx);
     size_t used;
 
-    if (!cpu_features->apple_sysregs_unlocked) {
+    if (cpu_features->m4_locked_sysregs) {
         // Mirror RT/WCOMB memory types in m1n1, restoring WB only after TLBI. The
         // last transition of each page in the stream wins.
         u64 *protect = (u64 *)scratch;

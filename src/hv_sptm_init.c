@@ -134,7 +134,7 @@ static void sptm_dart_sid_states(int node, const char *name, struct sptm_dart *d
                     state->pt_end = pt_region[1];
                     snprintf(property, sizeof(property), "l2-tt-%u", sid);
                     state->root = sptm_adt_integer(node, property, state->pt_start);
-                    if (!cpu_features->apple_sysregs_unlocked && !strcmp(name, "dart-pmp") &&
+                    if (cpu_features->m4_locked_sysregs && !strcmp(name, "dart-pmp") &&
                         !sid)
                         state->flags |= SPTM_DART_SID_ENABLED;
                 }

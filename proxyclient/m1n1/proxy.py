@@ -504,7 +504,7 @@ CPUFeatures = Struct(
     "uncore_version" / UncoreVersion,
     "disable_dc_mva" / bool_,
     "acc_cfg" / bool_,
-    "apple_sysregs_unlocked" / bool_,
+    "m4_locked_sysregs" / bool_,
     "workaround_cyclone_cache" / bool_,
     "nex_powergating" / bool_,
     "fast_ipi" / bool_,
@@ -516,7 +516,8 @@ CPUFeatures = Struct(
     "sme_enabled" / bool_,
     "sapt" / bool_,
     "cyc_ovrd" / bool_,
-    Padding(2),
+    "macho_unlocked" / bool_,
+    Padding(1),
 )
 
 # Uses UartInterface.proxyreq() to send requests to M1N1 and process

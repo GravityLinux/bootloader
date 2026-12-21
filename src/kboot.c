@@ -408,7 +408,7 @@ static int dt_set_memory(void)
 
     // iBoot makes this CTRR range writable only from the boot CPU. Keep Linux from assigning its
     // pages to secondary CPUs.
-    if (!cpu_features->apple_sysregs_unlocked) {
+    if (cpu_features->m4_locked_sysregs) {
         u64 ctrr_start = ALIGN_DOWN(mrs(SYS_IMP_APL_CTRR_LOWER_EL1), get_page_size());
         u64 ctrr_end = ALIGN_UP(mrs(SYS_IMP_APL_CTRR_UPPER_EL1) + SZ_4K, get_page_size());
 

@@ -128,7 +128,7 @@ if args.debug_xnu:
     hv.adt["chosen"].debug_enabled = 1
 
 # Strip exclave nodes only when running without an ExclaveCore bundle.
-if not args.raw and not u.cpu_features.apple_sysregs_unlocked and not args.exclave_bundle:
+if not args.raw and u.cpu_features.m4_locked_sysregs and not args.exclave_bundle:
     for name in ("/arm-io/exdisplaypipe", "/arm-io/exdisplaypipe-s-proxy",
                  "/arm-io/dcp-exclave-ioreporting", "/arm-io/dcp-exclave-mailbox"):
         try:
@@ -151,7 +151,7 @@ if args.logfile:
     hv.set_logfile(args.logfile.open("w"))
 
 # macOS-under-HV needs a specific boot-arg set when Apple sysregs are locked.
-if not args.raw and not u.cpu_features.apple_sysregs_unlocked:
+if not args.raw and u.cpu_features.m4_locked_sysregs:
     hv.set_bootargs(sptm_hv_boot_args(args.boot_args))
 elif len(args.boot_args) > 0:
     boot_args = " ".join(args.boot_args)
@@ -179,10 +179,10 @@ else:
 if args.exclave_bundle:
     hv.load_exclave(args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)
 
-if not args.raw and not u.cpu_features.apple_sysregs_unlocked:
+if not args.raw and u.cpu_features.m4_locked_sysregs:
     hv.populate_manifest_love()
 
-if not args.raw and not u.cpu_features.apple_sysregs_unlocked:
+if not args.raw and u.cpu_features.m4_locked_sysregs:
     sptm_symbols = tuple(
         hv.symbol_dict[f"com.apple.kernel:{name}"]
         for name in (

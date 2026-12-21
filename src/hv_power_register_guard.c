@@ -100,7 +100,7 @@ static bool power_guard_hook(struct exc_info *ctx, u64 ipa, u64 *value, bool wri
 
 int hv_map_power_register_guard(void)
 {
-    if (cpu_features->apple_sysregs_unlocked)
+    if (!cpu_features->m4_locked_sysregs)
         return 0;
 
     int cpus = adt_path_offset(adt, "/cpus");

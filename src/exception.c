@@ -228,7 +228,7 @@ void print_regs(u64 *regs, int el12)
     printf("L2C_ERR_STS: 0x%lx\n", sts);
     printf("L2C_ERR_ADR: 0x%lx\n", mrs(SYS_IMP_APL_L2C_ERR_ADR));
     printf("L2C_ERR_INF: 0x%lx\n", mrs(SYS_IMP_APL_L2C_ERR_INF));
-    if (cpu_features->apple_sysregs_unlocked) {
+    if (!cpu_features->m4_locked_sysregs || cpu_features->macho_unlocked) {
         msr(SYS_IMP_APL_L2C_ERR_STS, sts);
     }
 
@@ -333,7 +333,7 @@ void exc_sync(u64 *regs)
     if (!(exc_guard & GUARD_SILENT))
         print_regs(regs, el12);
 
-    if (cpu_features->apple_sysregs_unlocked) {
+    if (!cpu_features->m4_locked_sysregs || cpu_features->macho_unlocked) {
         u64 l2c_err_sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
         msr(SYS_IMP_APL_L2C_ERR_STS, l2c_err_sts); // Clear the L2C_ERR flag bits
     }

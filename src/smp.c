@@ -142,8 +142,7 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u32 core_ma
     if (spin_table[index].flag)
         return;
 
-    if (!cpu_features->apple_sysregs_unlocked &&
-        (read64(impl) & RVBAR_ADDR) != (u64)_vectors_start) {
+    if (cpu_features->m4_locked_sysregs && (read64(impl) & RVBAR_ADDR) != (u64)_vectors_start) {
         printf("Failed! \n    RVBAR (=0x%lx) is locked and differs from entry point (=0x%lx)\n",
                read64(impl) & RVBAR_ADDR, (u64)_vectors_start);
     }
@@ -169,7 +168,7 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u32 core_ma
 
     sysop("dsb sy");
 
-    if (cpu_features->apple_sysregs_unlocked) {
+    if (!cpu_features->m4_locked_sysregs) {
         // This also clears RVBAR_LOCK, so that HV can set RVBAR later when the core is running
         write64(impl, (u64)_vectors_start);
     }
