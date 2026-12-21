@@ -5,6 +5,7 @@
 #include "cpu_regs.h"
 #include "display.h"
 #include "gxf.h"
+#include "hv_sptm.h"
 #include "memory.h"
 #include "pcie.h"
 #include "smp.h"
@@ -29,7 +30,7 @@ int hv_pinned_cpu;
 int hv_want_cpu;
 
 static bool hv_has_ecv;
-static bool hv_should_exit[MAX_CPUS];
+bool hv_should_exit[MAX_CPUS];
 bool hv_started_cpus[MAX_CPUS];
 u64 hv_cpus_in_guest;
 u64 hv_saved_sp[MAX_CPUS];
@@ -44,6 +45,7 @@ struct hv_secondary_info_t {
     uint64_t apvmkeylo, apvmkeyhi, apsts;
     uint64_t actlr_el2;
     uint64_t actlr_el1;
+    uint64_t cptr_el2;
     uint64_t cnthctl;
     uint64_t sprr_config;
     uint64_t gxf_config;
@@ -54,7 +56,7 @@ struct hv_secondary_info_t {
 static struct hv_secondary_info_t hv_secondary_info;
 static u64 hv_secondary_regs[MAX_CPUS][4];
 
-static void hv_config_sme(bool verbose)
+void hv_config_sme(bool verbose)
 {
     if (!cpu_features->sme_enabled)
         return;
@@ -156,17 +158,13 @@ void hv_start(void *entry, u64 regs[4])
 
     hv_started_cpus[boot_cpu_idx] = true;
 
-    msr(VBAR_EL1, _hv_vectors_start);
-
-    if (gxf_enabled())
-        gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
-
     hv_secondary_info.hcr = mrs(HCR_EL2);
     hv_secondary_info.hacr = mrs(HACR_EL2);
     hv_secondary_info.vtcr = mrs(VTCR_EL2);
     hv_secondary_info.vttbr = mrs(VTTBR_EL2);
     hv_secondary_info.mdcr = mrs(MDCR_EL2);
     hv_secondary_info.mdscr = mrs(MDSCR_EL1);
+    hv_secondary_info.cptr_el2 = mrs(CPTR_EL2);
     hv_secondary_info.amx_ctl = mrs(SYS_IMP_APL_AMX_CTL_EL2);
     hv_secondary_info.apvmkeylo = mrs(SYS_IMP_APL_APVMKEYLO_EL2);
     hv_secondary_info.apvmkeyhi = mrs(SYS_IMP_APL_APVMKEYHI_EL2);
@@ -184,6 +182,14 @@ void hv_start(void *entry, u64 regs[4])
         hv_secondary_info.agt_cnt_rdir_el12 = mrs(SYS_IMP_APL_AGTCNTRDIR_EL12);
     }
 
+    if (hv_sptm_active()) {
+        hv_sptm_start_primary();
+    } else {
+        msr(VBAR_EL1, _hv_vectors_start);
+        if (gxf_enabled())
+            gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
+    }
+
     hv_arm_tick(false);
     hv_pinned_cpu = -1;
     hv_want_cpu = -1;
@@ -191,6 +197,9 @@ void hv_start(void *entry, u64 regs[4])
     hv_apply_time_stealing_offset();
 
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
+
+    if (hv_sptm_active())
+        hv_sptm_teardown_cpu();
 
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
     spin_lock(&bhl);
@@ -220,6 +229,9 @@ void hv_start(void *entry, u64 regs[4])
         }
     }
 
+    if (hv_sptm_active())
+        hv_sptm_finish();
+
     printf("HV: All CPUs exited\n");
     spin_unlock(&bhl);
 }
@@ -228,19 +240,14 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
 {
     // Give the guest this core's identity instead of stale firmware state.
     msr(VMPIDR_EL2, mrs(MPIDR_EL1));
+    msr(VPIDR_EL2, mrs(MIDR_EL1));
 
-    if (supports_gxf())
-        gxf_init();
-
-    msr(VBAR_EL1, _hv_vectors_start);
-
-    msr(HCR_EL2, info->hcr);
-    hv_config_sme(false);
-    msr(HACR_EL2, info->hacr);
     msr(VTCR_EL2, info->vtcr);
     msr(VTTBR_EL2, info->vttbr);
     msr(MDCR_EL2, info->mdcr);
     msr(MDSCR_EL1, info->mdscr);
+    msr(CPTR_EL2, info->cptr_el2);
+    hv_config_sme(false);
 
     msr(SYS_IMP_APL_AMX_CTL_EL2, info->amx_ctl);
     msr(SYS_IMP_APL_APVMKEYLO_EL2, info->apvmkeylo);
@@ -252,12 +259,6 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
     else
         msr(SYS_IMP_APL_ACTLR_EL12, info->actlr_el1);
     msr(CNTHCTL_EL2, info->cnthctl);
-    if (supports_gxf()) {
-        msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
-        /* GXF_CONFIG is UNDEF unless SPRR is enabled */
-        if (info->sprr_config & SPRR_CONFIG_EN)
-            msr(SYS_IMP_APL_GXF_CONFIG_EL1, info->gxf_config);
-    }
     if (cpu_features->counter_redirect) {
         msr(SYS_IMP_APL_AGTCNTRDIR_EL1, info->agt_cnt_rdir_el1);
         msr(SYS_IMP_APL_AGTCNTRDIR_EL12, info->agt_cnt_rdir_el12);
@@ -266,8 +267,26 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
     if (cpu_features->cyc_ovrd)
         reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
 
-    if (gxf_enabled())
-        gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
+    if (hv_sptm_active()) {
+        hv_sptm_init_secondary(smp_id());
+    } else {
+        if (supports_gxf())
+            gxf_init();
+
+        msr(VBAR_EL1, _hv_vectors_start);
+        msr(HCR_EL2, info->hcr);
+        msr(HACR_EL2, info->hacr);
+
+        if (supports_gxf()) {
+            msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
+            /* GXF_CONFIG is UNDEF unless SPRR is enabled */
+            if (info->sprr_config & SPRR_CONFIG_EN)
+                msr(SYS_IMP_APL_GXF_CONFIG_EL1, info->gxf_config);
+        }
+
+        if (gxf_enabled())
+            gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
+    }
 
     hv_arm_tick(true);
 }
@@ -275,7 +294,13 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
 static void hv_enter_secondary(void *entry, u64 regs[4])
 {
     hv_apply_time_stealing_offset();
+    if (hv_sptm_active())
+        hv_sptm_enter_prep();
+
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
+
+    if (hv_sptm_active())
+        hv_sptm_teardown_cpu();
 
     spin_lock(&bhl);
 
@@ -289,6 +314,12 @@ static void hv_enter_secondary(void *entry, u64 regs[4])
 
 void hv_start_secondary(int cpu, void *entry, u64 regs[4])
 {
+    if (cpu < 0 || cpu >= MAX_CPUS)
+        return;
+
+    if (hv_sptm_active())
+        hv_sptm_prepare_secondary(cpu);
+
     mmu_init_secondary(cpu);
     smp_call4(cpu, hv_init_secondary, (u64)&hv_secondary_info, 0, 0, 0);
     smp_wait(cpu);
