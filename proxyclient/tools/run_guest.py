@@ -12,32 +12,6 @@ from io import BytesIO
 def volumespec(s):
     return tuple(s.split(":", 2))
 
-
-def sptm_hv_boot_args(extra=()):
-    def boot_arg_key(arg):
-        return arg.split("=", 1)[0]
-
-    words = list(extra)
-    defaults = [
-        "-nobsdmgroot",          # dodges a panic we otherwise hit on this boot path
-        "wdt=-1",                # disables some internal XNU watchdog
-        "sprr_tpro=0",           # disable XNU's TPRO boot policy; the commpage bit is patched separately
-        "sprr_tpro_pagers=0",    # ... same, for pager mappings
-        "wfi=0",                 # raw M4 WFI can lose PE state without CYC_OVRD
-        "cluster_power=0",       # EL2 owns live cluster state until warm power-up is emulated
-        "processor_exit=0",      # keep every booted logical CPU available to the scheduler
-        "vm_compressor=0",       # avoid WKDMC instruction that faults in raw mode
-        "-v",                    # Optional: verbose boot
-        f"msgbuf={1024 * 1024}", # Optional: enlarge the kernel msgbuf
-        "amfi_get_out_of_my_way=1", # Optional: allow guest tooling to run
-        "amfi_allow_only_tc_override=2",
-    ]
-    for arg in defaults:
-        key = boot_arg_key(arg)
-        if not any(boot_arg_key(w) == key for w in words):
-            words.append(arg)
-    return " ".join(words)
-
 parser = argparse.ArgumentParser(description='Run a Mach-O payload under the hypervisor')
 parser.add_argument('-s', '--symbols', type=pathlib.Path)
 parser.add_argument('-m', '--script', type=pathlib.Path, action='append', default=[])
@@ -55,12 +29,6 @@ parser.add_argument('--strip-node', action="append", default=[], metavar='SUBSTR
 parser.add_argument('-r', '--raw', action="store_true")
 parser.add_argument('-E', '--entry-point', action="store", type=int, help="Entry point for the raw image", default=0x800)
 parser.add_argument('-a', '--append-payload', type=pathlib.Path, action="append", default=[])
-parser.add_argument('--exclave-bundle', type=pathlib.Path, default=None,
-                    help='ExclaveCore bundle (raw BUND or IM4P/IMG4).')
-parser.add_argument('--exclave-trustcache', type=pathlib.Path, default=None,
-                    help='ExclaveOS trust cache payload (raw or IM4P/IMG4).')
-parser.add_argument('--exclave-integrity-catalog', type=pathlib.Path, default=None,
-                    help='ExclaveOS integrity catalog payload (raw or IM4P/IMG4).')
 parser.add_argument('-v', '--volume', type=volumespec, action='append',
                     help='Attach a 9P virtio device for file export to the guest. The argument is a host path to the '
                          'exported tree, joined by colon (\':\') with a tag under which the tree will be advertised '
@@ -68,10 +36,6 @@ parser.add_argument('-v', '--volume', type=volumespec, action='append',
 parser.add_argument('payload', type=pathlib.Path)
 parser.add_argument('boot_args', default=[], nargs="*")
 args = parser.parse_args()
-
-if any((args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)) and not all(
-        (args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)):
-    parser.error("--exclave-bundle, --exclave-trustcache and --exclave-integrity-catalog must be used together")
 
 from graviton.proxy import *
 from graviton.proxyutils import *
@@ -127,22 +91,6 @@ if args.strip_node:
 if args.debug_xnu:
     hv.adt["chosen"].debug_enabled = 1
 
-# Strip exclave nodes only when running without an ExclaveCore bundle.
-if not args.raw and u.cpu_features.m4_locked_sysregs and not args.exclave_bundle:
-    for name in ("/arm-io/exdisplaypipe", "/arm-io/exdisplaypipe-s-proxy",
-                 "/arm-io/dcp-exclave-ioreporting", "/arm-io/dcp-exclave-mailbox"):
-        try:
-            del hv.adt[name]
-        except KeyError:
-            pass
-    # Clear the stale exclave route so DCP falls back to its ASC mailbox.
-    try:
-        nub = hv.adt["/arm-io/dcp/iop-dcp-nub"]
-        if getattr(nub, "routes", None) is not None:
-            del nub.routes
-    except KeyError:
-        pass
-
 if args.volume:
     for path, tag in args.volume:
         hv.attach_virtio(Virtio9PTransport(root=path, tag=tag))
@@ -150,10 +98,7 @@ if args.volume:
 if args.logfile:
     hv.set_logfile(args.logfile.open("w"))
 
-# macOS-under-HV needs a specific boot-arg set when Apple sysregs are locked.
-if not args.raw and u.cpu_features.m4_locked_sysregs:
-    hv.set_bootargs(sptm_hv_boot_args(args.boot_args))
-elif len(args.boot_args) > 0:
+if len(args.boot_args) > 0:
     boot_args = " ".join(args.boot_args)
     hv.set_bootargs(boot_args)
 
@@ -176,22 +121,8 @@ if args.raw:
 else:
     hv.load_macho(payload, symfile=symfile)
 
-if args.exclave_bundle:
-    hv.load_exclave(args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)
-
-if not args.raw and u.cpu_features.m4_locked_sysregs:
+if not args.raw and u.cpu_features.locked_sysregs:
     hv.populate_manifest_love()
-
-if not args.raw and u.cpu_features.m4_locked_sysregs:
-    sptm_symbols = tuple(
-        hv.symbol_dict[f"com.apple.kernel:{name}"]
-        for name in (
-            "_cons_ops",
-            "_PAGE_SHIFT_CONST",
-            "__TEXT",
-        )
-    )
-    hv.sptm_symbols = sptm_symbols
 
 PMU(u).reset_panic_counter()
 

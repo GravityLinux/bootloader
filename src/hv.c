@@ -5,7 +5,6 @@
 #include "cpu_regs.h"
 #include "display.h"
 #include "gxf.h"
-#include "hv_sptm.h"
 #include "memory.h"
 #include "pcie.h"
 #include "smp.h"
@@ -50,53 +49,10 @@ struct hv_secondary_info_t {
     uint64_t gxf_config;
     uint64_t agt_cnt_rdir_el1;
     uint64_t agt_cnt_rdir_el12;
-    uint64_t guest_ttbr0;
-    uint64_t guest_ttbr1;
-    uint64_t guest_tcr;
-    uint64_t guest_mair;
-    uint64_t guest_amair;
-    uint64_t guest_contextidr;
-    uint64_t guest_cpacr;
-    uint64_t guest_vbar;
-    uint64_t guest_sctlr;
 };
 
 static struct hv_secondary_info_t hv_secondary_info;
 static u64 hv_secondary_regs[MAX_CPUS][4];
-
-static void hv_capture_guest_el12_state(struct hv_secondary_info_t *info)
-{
-    info->guest_ttbr0 = mrs(TTBR0_EL12);
-    info->guest_ttbr1 = mrs(TTBR1_EL12);
-    info->guest_tcr = mrs(TCR_EL12);
-    info->guest_mair = mrs(MAIR_EL12);
-    info->guest_amair = mrs(AMAIR_EL12);
-    info->guest_contextidr = mrs(CONTEXTIDR_EL12);
-    info->guest_cpacr = mrs(CPACR_EL12);
-    info->guest_vbar = mrs(VBAR_EL12);
-    info->guest_sctlr = mrs(SCTLR_EL12);
-}
-
-static void hv_restore_guest_el12_state(const struct hv_secondary_info_t *info)
-{
-    /*
-     * On SPTM-enabled SoCs XNU boots with the mmu already enabled and expect
-     * seeded state (previous SoCs would enable the mmu and create the state
-     * themselves). Leaving stale m1n1 EL2 state causes the secondaries to
-     * fault; program them with the running guest EL1 state instead.
-     */
-    msr(TTBR0_EL12, info->guest_ttbr0);
-    msr(TTBR1_EL12, info->guest_ttbr1);
-    msr(TCR_EL12, info->guest_tcr);
-    msr(MAIR_EL12, info->guest_mair);
-    msr(AMAIR_EL12, info->guest_amair);
-    msr(CONTEXTIDR_EL12, info->guest_contextidr);
-    msr(CPACR_EL12, info->guest_cpacr);
-    msr(VBAR_EL12, info->guest_vbar);
-    sysop("isb");
-    msr(SCTLR_EL12, info->guest_sctlr);
-    sysop("isb");
-}
 
 static void hv_config_sme(bool verbose)
 {
@@ -142,9 +98,6 @@ void hv_init(void)
               HCR_RW |  // AArch64 guest
               HCR_AMO | // Trap SError exceptions
               HCR_VM;   // Enable stage 2 translation
-
-    if (cpu_features->m4_locked_sysregs)
-        hcr |= HCR_TIDCP;
 
     if (FIELD_GET(GENMASK(11, 8), mrs(ID_AA64PFR1_EL1)) >= 2)
         hcr |= HCR_ATA | HCR_DCT;
@@ -195,8 +148,6 @@ void hv_start(void *entry, u64 regs[4])
         return;
     }
 
-    sptm_boot_prepare_start(boot_cpu_idx, &entry, regs, false);
-
     // Give the guest this core's identity instead of stale firmware state.
     msr(VMPIDR_EL2, mrs(MPIDR_EL1));
 
@@ -204,9 +155,6 @@ void hv_start(void *entry, u64 regs[4])
     memset(hv_started_cpus, 0, sizeof(hv_started_cpus));
 
     hv_started_cpus[boot_cpu_idx] = true;
-
-    // Install CPU/CPM power-state guards after guest device mappings exist.
-    hv_map_power_register_guard();
 
     msr(VBAR_EL1, _hv_vectors_start);
 
@@ -235,8 +183,6 @@ void hv_start(void *entry, u64 regs[4])
         hv_secondary_info.agt_cnt_rdir_el1 = mrs(SYS_IMP_APL_AGTCNTRDIR_EL1);
         hv_secondary_info.agt_cnt_rdir_el12 = mrs(SYS_IMP_APL_AGTCNTRDIR_EL12);
     }
-    if (cpu_features->m4_locked_sysregs)
-        hv_capture_guest_el12_state(&hv_secondary_info);
 
     hv_arm_tick(false);
     hv_pinned_cpu = -1;
@@ -317,9 +263,6 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
         msr(SYS_IMP_APL_AGTCNTRDIR_EL12, info->agt_cnt_rdir_el12);
     }
 
-    if (cpu_features->m4_locked_sysregs)
-        hv_restore_guest_el12_state(info);
-
     if (cpu_features->cyc_ovrd)
         reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
 
@@ -346,16 +289,6 @@ static void hv_enter_secondary(void *entry, u64 regs[4])
 
 void hv_start_secondary(int cpu, void *entry, u64 regs[4])
 {
-    sptm_boot_prepare_start(cpu, &entry, regs, true);
-
-    if (cpu_features->m4_locked_sysregs) {
-        hv_capture_guest_el12_state(&hv_secondary_info);
-        sptm_sk_get_cold_el12(&hv_secondary_info.guest_ttbr0, &hv_secondary_info.guest_ttbr1,
-                              &hv_secondary_info.guest_tcr, &hv_secondary_info.guest_mair,
-                              &hv_secondary_info.guest_amair, &hv_secondary_info.guest_contextidr,
-                              &hv_secondary_info.guest_vbar, &hv_secondary_info.guest_sctlr);
-    }
-
     mmu_init_secondary(cpu);
     smp_call4(cpu, hv_init_secondary, (u64)&hv_secondary_info, 0, 0, 0);
     smp_wait(cpu);
@@ -488,7 +421,6 @@ void hv_arm_tick(bool secondary)
     else
         msr(CNTP_TVAL_EL0, hv_tick_interval);
     msr(CNTP_CTL_EL0, CNTx_CTL_ENABLE);
-    hv_rearm_soft_timer();
 }
 
 void hv_maybe_exit(void)
