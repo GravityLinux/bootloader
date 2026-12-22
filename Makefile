@@ -338,8 +338,7 @@ build/%.rgba: data/%.png
 build/%.logo: build/%_256.rgba build/%_128.rgba
 	$(QUIET)echo "  PAYLOAD $@"
 	$(QUIET)mkdir -p "$(dir $@)"
-	@# Keep legacy m1n1_logo_256128 magic until shipped installers parse graviton_logo_256128.
-	$(QUIET)echo -n "m1n1_logo_256128" > $@
+	$(QUIET)echo -n "graviton_logo_256128" > $@
 	$(QUIET)cat $^ >> $@
 
 -include $(DEPDIR)/*
