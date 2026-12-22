@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-from m1n1.trace.dart import DARTTracer
+from graviton.trace.dart import DARTTracer
 
 DARTTracer = DARTTracer._reloadcls()
 

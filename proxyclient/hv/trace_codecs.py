@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-from m1n1.utils import RegMap
-from m1n1.trace.i2c import I2CTracer, I2CRegMapTracer
-from m1n1.hw.codecs import *
+from graviton.utils import RegMap
+from graviton.trace.i2c import I2CTracer, I2CRegMapTracer
+from graviton.hw.codecs import *
 
 hv.p.hv_set_time_stealing(0, 1)
 

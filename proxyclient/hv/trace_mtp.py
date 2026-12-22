@@ -2,13 +2,13 @@
 import struct
 
 from construct import *
-from m1n1.utils import *
-from m1n1.proxyutils import *
-from m1n1.constructutils import *
-from m1n1.trace.asc import ASCTracer, EP, EPState, msg, msg_log, DIR
-from m1n1.trace.dockchannel import DockChannelTracer
-from m1n1.trace.dart import DARTTracer
-from m1n1.fw.mtp import *
+from graviton.utils import *
+from graviton.proxyutils import *
+from graviton.constructutils import *
+from graviton.trace.asc import ASCTracer, EP, EPState, msg, msg_log, DIR
+from graviton.trace.dockchannel import DockChannelTracer
+from graviton.trace.dart import DARTTracer
+from graviton.fw.mtp import *
 
 class MTPTracer(ASCTracer):
     def handle_msg(self, direction, r0, r1):

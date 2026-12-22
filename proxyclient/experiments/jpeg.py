@@ -3,10 +3,10 @@
 import sys, pathlib
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 
-from m1n1.setup import *
-from m1n1.hw.dart import DART, DARTRegs
-from m1n1.hw.jpeg import *
-from m1n1.utils import *
+from graviton.setup import *
+from graviton.hw.dart import DART, DARTRegs
+from graviton.hw.jpeg import *
+from graviton.utils import *
 import argparse
 import struct
 import time

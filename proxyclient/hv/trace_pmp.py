@@ -1,9 +1,9 @@
-from m1n1.trace import Tracer
-from m1n1.trace.dart import DARTTracer
-from m1n1.trace.asc import ASCTracer, EP, EPState, msg, msg_log, DIR, EPContainer
-from m1n1.utils import *
-from m1n1.constructutils import *
-from m1n1.proxyutils import RegMonitor
+from graviton.trace import Tracer
+from graviton.trace.dart import DARTTracer
+from graviton.trace.asc import ASCTracer, EP, EPState, msg, msg_log, DIR, EPContainer
+from graviton.utils import *
+from graviton.constructutils import *
+from graviton.proxyutils import RegMonitor
 
 import sys
 import struct

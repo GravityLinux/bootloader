@@ -28,8 +28,8 @@ Safety:
 import os
 import time
 
-from m1n1.hv import TraceMode
-from m1n1.trace.sep import MesaSensorTracer, SEPTracer, _EventSink
+from graviton.hv import TraceMode
+from graviton.trace.sep import MesaSensorTracer, SEPTracer, _EventSink
 
 SEPTracer = SEPTracer._reloadcls()
 MesaSensorTracer = MesaSensorTracer._reloadcls()

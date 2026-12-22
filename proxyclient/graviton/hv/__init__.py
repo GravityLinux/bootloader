@@ -1,0 +1,2705 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+import io, sys, traceback, struct, array, bisect, os, plistlib, signal, runpy, secrets
+from construct import *
+
+from ..asm import ARMAsm
+from ..tgtypes import *
+from ..proxy import IODEV, START, EVENT, EXC, EXC_RET, ExcInfo
+from ..utils import *
+from ..sysreg import *
+from ..macho import MachO, MachOLoadCmdType
+from ..adt import load_adt, ADTNode
+from .. import xnutools, shell
+
+from .gdbserver import *
+from .types import *
+from .virtutils import *
+from .virtio import *
+
+__all__ = ["HV"]
+
+class HV(Reloadable):
+    PAC_MASK = 0xfffff00000000000
+
+    # Apple AMCC read-only region bounds, encoded as trapped sysreg tuples.
+    AMCC_RORGN_BEGIN = (3, 0, 11, 1, 2)
+    AMCC_RORGN_END = (3, 0, 11, 1, 3)
+
+    PTE_VALID               = 1 << 0
+
+    PTE_MEMATTR_UNCHANGED   = 0b1111 << 2
+    PTE_S2AP_RW             = 0b11 << 6
+    PTE_SH_IS               = 0b11 << 8
+    PTE_ACCESS              = 1 << 10
+    PTE_ATTRIBUTES          = PTE_ACCESS | PTE_SH_IS | PTE_S2AP_RW | PTE_MEMATTR_UNCHANGED
+
+    SPTE_TRACE_READ         = 1 << 63
+    SPTE_TRACE_WRITE        = 1 << 62
+    SPTE_TRACE_UNBUF        = 1 << 61
+    SPTE_MAP                = 0 << 50
+    SPTE_HOOK               = 1 << 50
+    SPTE_PROXY_HOOK_R       = 2 << 50
+    SPTE_PROXY_HOOK_W       = 3 << 50
+    SPTE_PROXY_HOOK_RW      = 4 << 50
+
+    MSR_REDIRECTS = {
+        SCTLR_EL1: SCTLR_EL12,
+        TTBR0_EL1: TTBR0_EL12,
+        TTBR1_EL1: TTBR1_EL12,
+        TCR_EL1: TCR_EL12,
+        ESR_EL1: ESR_EL12,
+        FAR_EL1: FAR_EL12,
+        AFSR0_EL1: AFSR0_EL12,
+        AFSR1_EL1: AFSR1_EL12,
+        MAIR_EL1: MAIR_EL12,
+        AMAIR_EL1: AMAIR_EL12,
+        CONTEXTIDR_EL1: CONTEXTIDR_EL12,
+        # ACTLR_EL1: ACTLR_EL12, # Handled in hv_exc.c, depends on CPU version
+        AMX_CONFIG_EL1: AMX_CONFIG_EL12,
+        SPRR_CONFIG_EL1: SPRR_CONFIG_EL12,
+        SPRR_PPERM_EL1: SPRR_PPERM_EL12,
+        SPRR_UPERM_EL0: SPRR_UPERM_EL02,
+        SPRR_AMRANGE_EL1: SPRR_AMRANGE_EL12,
+        SPRR_UMPRR_EL1: SPRR_UMPRR_EL12,
+        APCTL_EL1: APCTL_EL12,
+        APSTS_EL1: APSTS_EL12,
+        KERNKEYLO_EL1: KERNKEYLO_EL12,
+        KERNKEYHI_EL1: KERNKEYHI_EL12,
+        GXF_CONFIG_EL1: GXF_CONFIG_EL12,
+        GXF_PABENTRY_EL1: GXF_PABENTRY_EL12,
+        GXF_ENTRY_EL1: GXF_ENTRY_EL12,
+        VBAR_GL1: VBAR_GL12,
+        SPSR_GL1: SPSR_GL12,
+        ASPSR_GL1: ASPSR_GL12,
+        ESR_GL1: ESR_GL12,
+        ELR_GL1: ELR_GL12,
+    }
+
+    AIC_EVT_TYPE_HW = 1
+    IRQTRACE_IRQ = 1
+
+    def __init__(self, iface, proxy, utils, *, verbose=False):
+        self.iface = iface
+        self.p = proxy
+        self.u = utils
+        self.verbose = verbose
+        self.verbose_print = print if verbose else lambda *args, **kwargs: None
+        self.pac_mask = self.PAC_MASK
+        self.user_pac_mask = self.PAC_MASK
+        self.vbar_el1 = None
+        self.want_vbar = None
+        self.vectors = [None]
+        self._bps = [None, None, None, None, None]
+        self._bp_hooks = dict()
+        self._wps = [None, None, None, None]
+        self._wpcs = [0, 0, 0, 0]
+        self.sym_offset = 0
+        self.symbols = []
+        self.symbol_dict = {}
+        self.sysreg = {}
+        self.sysreg_ro_overrides = {}
+        self.novm = False
+        self._in_handler = False
+        self._sigint_pending = False
+        self._in_shell = False
+        self._gdbserver = None
+        self.vm_hooks = [None]
+        self.interrupt_map = {}
+        self.mmio_maps = DictRangeMap()
+        self.dirty_maps = BoolRangeMap()
+        self.tracer_caches = {}
+        self.shell_locals = {}
+        self.xnu_mode = False
+        self._update_shell_locals()
+        self.wdt_cpu = None
+        self.smp = True
+        self.hook_exceptions = False
+        self.started_cpus = {}
+        self.started = False
+        self.start_entry = None
+        self.start_args = None
+        self.secondary_start_entry = None
+        self.secondary_start_args = None
+        self.ctx = None
+        self.hvcall_handlers = {}
+        self.switching_context = False
+        self.show_timestamps = False
+        self.virtio_devs = {}
+        self.sptm_symbols = None
+        self.sptm_panic_state_pa = 0
+        self.adt_alloc_size = 0
+
+    def _reloadme(self):
+        super()._reloadme()
+        self._update_shell_locals()
+
+    def _update_shell_locals(self):
+        self.shell_locals.update({
+            "hv": self,
+            "iface": self.iface,
+            "p": self.p,
+            "u": self.u,
+            "trace": trace,
+            "TraceMode": TraceMode,
+        })
+
+        for attr in dir(self):
+            a = getattr(self, attr)
+            if callable(a):
+                self.shell_locals[attr] = getattr(self, attr)
+
+        self.shell_locals["ctx"] = self.context
+
+    def log(self, s, *args, show_cpu=True, console=True, **kwargs):
+        prefix = ""
+        if self.ctx is not None and show_cpu:
+            ts=""
+            if self.show_timestamps:
+                ts = f"[{self.u.mrs(CNTPCT_EL0):#x}]"
+            prefix = ts + f"[cpu{self.ctx.cpu_id}] "
+        if console:
+            print(prefix + s, *args, **kwargs)
+        if self.print_tracer.log_file:
+            print("# " + prefix + s, *args,
+                  file=self.print_tracer.log_file, **kwargs)
+
+    def unmap(self, ipa, size):
+        assert self.p.hv_map(ipa, 0, size, 0) >= 0
+
+    def map_hw(self, ipa, pa, size):
+        '''map IPA (Intermediate Physical Address) to actual PA'''
+        #print(f"map_hw {ipa:#x} -> {pa:#x} [{size:#x}]")
+        if (ipa & 0x3fff) != (pa & 0x3fff):
+            self.map_sw(ipa, pa, size)
+            return
+
+        ipa_p = align_up(ipa)
+        if ipa_p != ipa:
+            self.map_sw(ipa, pa, min(ipa_p - ipa, size))
+            pa += ipa_p - ipa
+            size -= ipa_p - ipa
+
+        if size <= 0:
+            return
+
+        size_p = align_down(size)
+        if size_p > 0:
+            #print(f"map_hw real {ipa_p:#x} -> {pa:#x} [{size_p:#x}]")
+            assert self.p.hv_map(ipa_p, pa | self.PTE_ATTRIBUTES | self.PTE_VALID, size_p, 1) >= 0
+
+        if size_p != size:
+            self.map_sw(ipa_p + size_p, pa + size_p, size - size_p)
+
+    def map_sw(self, ipa, pa, size):
+        #print(f"map_sw {ipa:#x} -> {pa:#x} [{size:#x}]")
+        assert self.p.hv_map(ipa, pa | self.SPTE_MAP, size, 1) >= 0
+
+    def map_hook(self, ipa, size, read=None, write=None, **kwargs):
+        index = len(self.vm_hooks)
+        self.vm_hooks.append((read, write, ipa, kwargs))
+        self.map_hook_idx(ipa, size, index, read is not None, write is not None)
+
+    def map_hook_idx(self, ipa, size, index, read=False, write=False, flags=0):
+        if read:
+            if write:
+                t = self.SPTE_PROXY_HOOK_RW
+            else:
+                t = self.SPTE_PROXY_HOOK_R
+        elif write:
+            t = self.SPTE_PROXY_HOOK_W
+        else:
+            assert False
+
+        assert self.p.hv_map(ipa, (index << 2) | flags | t, size, 0) >= 0
+
+    def readmem(self, va, size):
+        '''read from virtual memory'''
+        with io.BytesIO() as buffer:
+            while size > 0:
+                pa = self.p.hv_translate(va, False, False)
+                if pa == 0:
+                    break
+
+                size_in_page = 4096 - (va % 4096)
+                if size < size_in_page:
+                    buffer.write(self.iface.readmem(pa, size))
+                    break
+
+                buffer.write(self.iface.readmem(pa, size_in_page))
+                va += size_in_page
+                size -= size_in_page
+
+            return buffer.getvalue()
+
+    def writemem(self, va, data):
+        '''write to virtual memory'''
+        written = 0
+        while written < len(data):
+            pa = self.p.hv_translate(va, False, True)
+            if pa == 0:
+                break
+
+            size_in_page = 4096 - (va % 4096)
+            if len(data) - written < size_in_page:
+                self.iface.writemem(pa, data[written:])
+                written = len(data)
+                break
+
+            self.iface.writemem(pa, data[written:written + size_in_page])
+            va += size_in_page
+            written += size_in_page
+
+        return written
+
+    def trace_irq(self, device, num, count, flags):
+        for n in range(num, num + count):
+            if flags & self.IRQTRACE_IRQ:
+                self.interrupt_map[n] = device
+            else:
+                self.interrupt_map.pop(n, None)
+
+        start, size = self.adt["/arm-io/aic"].get_reg(0)
+        zone = irange(start, size)
+        if len(self.interrupt_map):
+            self.add_tracer(zone, "AIC_IRQ", TraceMode.RESERVED)
+        else:
+            self.del_tracer(zone, "AIC_IRQ")
+
+        assert self.p.hv_trace_irq(self.AIC_EVT_TYPE_HW, num, count, flags) > 0
+
+    def add_tracer(self, zone, ident, mode=TraceMode.ASYNC, read=None, write=None, **kwargs):
+        assert mode in (TraceMode.RESERVED, TraceMode.OFF, TraceMode.BYPASS) or read or write
+        self.mmio_maps[zone, ident] = (mode, ident, read, write, kwargs)
+        self.dirty_maps.set(zone)
+
+    def del_tracer(self, zone, ident):
+        del self.mmio_maps[zone, ident]
+        self.dirty_maps.set(zone)
+
+    def clear_tracers(self, ident):
+        for r, v in self.mmio_maps.items():
+            if ident in v:
+                v.pop(ident)
+                self.dirty_maps.set(r)
+
+    def trace_device(self, path, mode=TraceMode.ASYNC, ranges=None):
+        node = self.adt[path]
+        for index in range(len(node.reg)):
+            if ranges is not None and index not in ranges:
+                continue
+            addr, size = node.get_reg(index)
+            self.trace_range(irange(addr, size), mode)
+
+    def trace_range(self, zone, mode=TraceMode.ASYNC, read=True, write=True, name=None):
+        if mode is True:
+            mode = TraceMode.ASYNC
+        if mode and mode != TraceMode.OFF:
+            self.add_tracer(zone, "PrintTracer", mode,
+                            self.print_tracer.event_mmio if read else None,
+                            self.print_tracer.event_mmio if write else None,
+                            start=zone.start,
+                            name=name)
+        else:
+            self.del_tracer(zone, "PrintTracer")
+
+    def pt_update(self):
+        if not self.dirty_maps:
+            return
+
+        self.dirty_maps.compact()
+        self.mmio_maps.compact()
+
+        top = 0
+        mapped_regions = 0
+        unmapped_regions = 0
+
+        for zone in self.dirty_maps:
+            if zone.stop <= top:
+                continue
+            top = max(top, zone.start)
+
+            for mzone, maps in self.mmio_maps.overlaps(zone):
+                if mzone.stop <= top:
+                    continue
+                if top < mzone.start:
+                    self.unmap(top, mzone.start - top)
+                    unmapped_regions += 1
+                    self.log(f"PT[{top:09x}:{mzone.start:09x}] -> *UNMAPPED*",
+                             console=self.verbose)
+
+                top = mzone.stop
+                if not maps:
+                    continue
+                maps = sorted(maps.values(), reverse=True)
+                mode, ident, read, write, kwargs = maps[0]
+
+                need_read = any(m[2] for m in maps)
+                need_write = any(m[3] for m in maps)
+
+                if mode == TraceMode.RESERVED:
+                    mapped_regions += 1
+                    self.log(
+                        f"PT[{mzone.start:09x}:{mzone.stop:09x}] -> "
+                        f"RESERVED {ident}",
+                        console=self.verbose,
+                    )
+                    continue
+                elif mode in (TraceMode.HOOK, TraceMode.SYNC):
+                    self.map_hook_idx(mzone.start, mzone.stop - mzone.start, 0,
+                                      need_read, need_write)
+                    if mode == TraceMode.HOOK:
+                        for m2, i2, r2, w2, k2 in maps[1:]:
+                            if m2 == TraceMode.HOOK:
+                                self.log(f"!! Conflict: HOOK {i2}")
+                elif mode == TraceMode.WSYNC:
+                    flags = self.SPTE_TRACE_READ if need_read else 0
+                    self.map_hook_idx(mzone.start, mzone.stop - mzone.start, 0,
+                                      False, need_write, flags=flags)
+                elif mode in (TraceMode.UNBUF, TraceMode.ASYNC, TraceMode.BYPASS):
+                    pa = mzone.start
+                    if mode == TraceMode.UNBUF:
+                        pa |= self.SPTE_TRACE_UNBUF
+                    if need_read:
+                        pa |= self.SPTE_TRACE_READ
+                    if need_write:
+                        pa |= self.SPTE_TRACE_WRITE
+                    self.map_sw(mzone.start, pa, mzone.stop - mzone.start)
+                elif mode == TraceMode.OFF:
+                    self.map_hw(mzone.start, mzone.start, mzone.stop - mzone.start)
+                    mapped_regions += 1
+                    self.log(
+                        f"PT[{mzone.start:09x}:{mzone.stop:09x}] -> "
+                        f"HW:{ident}",
+                        console=self.verbose,
+                    )
+                    continue
+
+                rest = [m[1] for m in maps[1:] if m[0] != TraceMode.OFF]
+                if rest:
+                    rest = " (+ " + ", ".join(rest) + ")"
+                else:
+                    rest = ""
+
+                mapped_regions += 1
+                self.log(
+                    f"PT[{mzone.start:09x}:{mzone.stop:09x}] -> "
+                    f"{mode.name}.{'R' if read else ''}"
+                    f"{'W' if read else ''} {ident}{rest}",
+                    console=self.verbose,
+                )
+
+            if top < zone.stop:
+                self.unmap(top, zone.stop - top)
+                unmapped_regions += 1
+                self.log(f"PT[{top:09x}:{zone.stop:09x}] -> *UNMAPPED*",
+                         console=self.verbose)
+
+        self.u.inst(0xd50c83df) # tlbi vmalls12e1is
+        self.dirty_maps.clear()
+        self.log(
+            f"Updated page tables: {mapped_regions + unmapped_regions} "
+            f"regions ({mapped_regions} mapped/reserved, "
+            f"{unmapped_regions} unmapped)"
+        )
+
+    def shellwrap(self, func, description, update=None, needs_ret=False):
+
+        while True:
+            try:
+                return func()
+            except Exception:
+                print(f"Exception in {description}")
+                traceback.print_exc()
+
+            if not self.ctx:
+                print("Running in asynchronous context. Target operations are not available.")
+
+            def do_exit(i):
+                raise shell.ExitConsole(i)
+
+            self.shell_locals["skip"] = lambda: do_exit(1)
+            self.shell_locals["cont"] = lambda: do_exit(0)
+            ret = self.run_shell("Entering debug shell", "Returning to tracer")
+            self.shell_locals["skip"] = self.skip
+            self.shell_locals["cont"] = self.cont
+
+            if self.ctx:
+                self.cpu() # Return to the original CPU to avoid confusing things
+
+            if ret == 1:
+                if needs_ret:
+                    print("Cannot skip, return value required.")
+                else:
+                    return
+
+            if update:
+                update()
+
+    def run_shell(self, entry_msg="Entering shell", exit_msg="Continuing"):
+        def handle_sigusr1(signal, stack):
+            raise shell.ExitConsole(EXC_RET.HANDLED)
+
+        def handle_sigusr2(signal, stack):
+            raise shell.ExitConsole(EXC_RET.EXIT_GUEST)
+
+        default_sigusr1 = signal.signal(signal.SIGUSR1, handle_sigusr1)
+        try:
+            default_sigusr2 = signal.signal(signal.SIGUSR2, handle_sigusr2)
+            try:
+                self._in_shell = True
+                try:
+                    if not self._gdbserver is None:
+                        self._gdbserver.notify_in_shell()
+                    return shell.run_shell(self.shell_locals, entry_msg, exit_msg)
+                finally:
+                    self._in_shell = False
+            finally:
+                signal.signal(signal.SIGUSR2, default_sigusr2)
+        finally:
+            signal.signal(signal.SIGUSR1, default_sigusr1)
+
+    @property
+    def in_shell(self):
+        return self._in_shell
+
+    def gdbserver(self, address="/tmp/.graviton-unix", log=None):
+        '''activate gdbserver'''
+        if not self._gdbserver is None:
+            raise Exception("gdbserver is already running")
+
+        self._gdbserver = GDBServer(self, address, log)
+        self._gdbserver.activate()
+
+    def shutdown_gdbserver(self):
+        '''shutdown gdbserver'''
+        self._gdbserver.shutdown()
+        self._gdbserver = None
+
+    def handle_mmiotrace(self, data):
+        evt = EvtMMIOTrace.parse(data)
+
+        def do_update():
+            nonlocal mode, ident, read, write, kwargs
+            read = lambda *args, **kwargs: None
+            write = lambda *args, **kwargs: None
+
+            m = self.mmio_maps[evt.addr].get(ident, None)
+            if not m:
+                return
+
+            mode, ident, read_, write_, kwargs = m
+            read = read_ or read
+            write = write_ or write
+
+        maps = sorted(self.mmio_maps[evt.addr].values(), reverse=True)
+        for mode, ident, read, write, kwargs in maps:
+            if mode > TraceMode.WSYNC or (evt.flags.WRITE and mode > TraceMode.UNBUF):
+                print(f"ERROR: mmiotrace event but expected {mode.name} mapping")
+                continue
+            if mode == TraceMode.OFF:
+                continue
+            if evt.flags.WRITE:
+                if write:
+                    self.shellwrap(lambda: write(evt, **kwargs),
+                                   f"Tracer {ident}:write ({mode.name})", update=do_update)
+            else:
+                if read:
+                    self.shellwrap(lambda: read(evt, **kwargs),
+                                   f"Tracer {ident}:read ({mode.name})", update=do_update)
+
+    def handle_vm_hook_mapped(self, ctx, data):
+        maps = sorted(self.mmio_maps[data.addr].values(), reverse=True)
+
+        if not maps:
+            raise Exception(f"VM hook without a mapping at {data.addr:#x}")
+
+        def do_update():
+            nonlocal mode, ident, read, write, kwargs
+            read = lambda *args, **kwargs: None
+            write = lambda *args, **kwargs: None
+
+            m = self.mmio_maps[data.addr].get(ident, None)
+            if not m:
+                return
+
+            mode, ident, read_, write_, kwargs = m
+            read = read_ or read
+            write = write_ or write
+
+        mode, ident, read, write, kwargs = maps[0]
+
+        first = 0
+
+        val = data.data
+
+        if mode not in (TraceMode.HOOK, TraceMode.SYNC, TraceMode.WSYNC):
+            raise Exception(f"VM hook with unexpected mapping at {data.addr:#x}: {maps[0][0].name}")
+
+        if not data.flags.WRITE:
+            if mode == TraceMode.HOOK and not read:
+                mode = TraceMode.SYNC
+                first += 1
+
+            if mode == TraceMode.HOOK:
+                val = self.shellwrap(lambda: read(data.addr, 8 << data.flags.WIDTH, **kwargs),
+                                     f"Tracer {ident}:read (HOOK)", update=do_update, needs_ret=True)
+
+                if not isinstance(val, list) and not isinstance(val, tuple):
+                    val = [val]
+                first += 1
+            elif mode == TraceMode.SYNC:
+                try:
+                    val = self.u.read(data.addr, 8 << data.flags.WIDTH)
+                except:
+                    self.log(f"MMIO read failed: {data.addr:#x} (w={data.flags.WIDTH})")
+                    raise
+                if not isinstance(val, list) and not isinstance(val, tuple):
+                    val = [val]
+            elif mode == TraceMode.WSYNC:
+                raise Exception(f"VM hook with unexpected mapping at {data.addr:#x}: {maps[0][0].name}")
+
+            for i in range(1 << max(0, data.flags.WIDTH - 3)):
+                self.p.write64(ctx.data + 16 + 8 * i, val[i])
+
+        elif mode == TraceMode.HOOK:
+            first += 1
+
+        flags = data.flags.copy()
+        flags.CPU = self.ctx.cpu_id
+        width = data.flags.WIDTH
+
+        if width > 3:
+            flags.WIDTH = 3
+            flags.MULTI = 1
+
+        for i in range(1 << max(0, width - 3)):
+            evt = Container(
+                flags = flags,
+                reserved = 0,
+                pc = ctx.elr,
+                addr = data.addr + 8 * i,
+                data = val[i]
+            )
+
+            for mode, ident, read, write, kwargs in maps[first:]:
+                if flags.WRITE:
+                    if write:
+                        self.shellwrap(lambda: write(evt, **kwargs),
+                                       f"Tracer {ident}:write ({mode.name})", update=do_update)
+                else:
+                    if read:
+                        self.shellwrap(lambda: read(evt, **kwargs),
+                                       f"Tracer {ident}:read ({mode.name})", update=do_update)
+
+        if data.flags.WRITE:
+            mode, ident, read, write, kwargs = maps[0]
+
+            if data.flags.WIDTH <= 3:
+                wval = val[0]
+            else:
+                wval = val
+
+            if mode == TraceMode.HOOK and not write:
+                mode = TraceMode.SYNC
+
+            if mode == TraceMode.HOOK:
+                self.shellwrap(lambda: write(data.addr, wval, 8 << data.flags.WIDTH, **kwargs),
+                            f"Tracer {ident}:write (HOOK)", update=do_update)
+            elif mode in (TraceMode.SYNC, TraceMode.WSYNC):
+                try:
+                    self.u.write(data.addr, wval, 8 << data.flags.WIDTH)
+                except:
+                    if data.flags.WIDTH > 3:
+                        wval = wval[0]
+                    self.log(f"MMIO write failed: {data.addr:#x} = {wval} (w={data.flags.WIDTH})")
+                    raise
+
+        return True
+
+    def handle_vm_hook(self, ctx):
+        data = self.iface.readstruct(ctx.data, VMProxyHookData)
+
+        if data.id == 0:
+            return self.handle_vm_hook_mapped(ctx, data)
+
+        rfunc, wfunc, base, kwargs = self.vm_hooks[data.id]
+
+        d = data.data
+        if data.flags.WIDTH < 3:
+            d = d[0]
+
+        if data.flags.WRITE:
+            wfunc(base, data.addr - base, d, 8 << data.flags.WIDTH, **kwargs)
+        else:
+            val = rfunc(base, data.addr - base, 8 << data.flags.WIDTH, **kwargs)
+            if not isinstance(val, list) and not isinstance(val, tuple):
+                val = [val]
+            for i in range(1 << max(0, data.flags.WIDTH - 3)):
+                self.p.write64(ctx.data + 16 + 8 * i, val[i])
+
+        return True
+
+    def handle_irqtrace(self, data):
+        evt = EvtIRQTrace.parse(data)
+
+        if evt.type == self.AIC_EVT_TYPE_HW and evt.flags & self.IRQTRACE_IRQ:
+            dev = self.interrupt_map[int(evt.num)]
+            print(f"IRQ: {dev}: {evt.num}")
+
+    def addr(self, addr):
+        unslid_addr = addr + self.sym_offset
+        if self.xnu_mode and (addr < self.tba.virt_base or unslid_addr < self.macho.vmin):
+            return f"0x{addr:x}"
+
+        saddr, name = self.sym(addr)
+
+        if name is None:
+            return f"0x{addr:x} (0x{unslid_addr:x})"
+
+        return f"0x{addr:x} ({name}+0x{unslid_addr - saddr:x})"
+
+    def resolve_symbol(self, name):
+        return self.symbol_dict[name] - self.sym_offset
+
+    def sym(self, addr):
+        unslid_addr = addr + self.sym_offset
+
+        if self.xnu_mode and (addr < self.tba.virt_base or unslid_addr < self.macho.vmin):
+            return None, None
+
+        idx = bisect.bisect_left(self.symbols, (unslid_addr + 1, "")) - 1
+        if idx < 0 or idx >= len(self.symbols):
+            return None, None
+
+        return self.symbols[idx]
+
+    def get_sym(self, addr):
+        a, name = self.sym(addr)
+        if addr == a:
+            return name
+        else:
+            return None
+
+    def handle_msr(self, ctx, iss=None):
+        if iss is None:
+            iss = ctx.esr.ISS
+        iss = ESR_ISS_MSR(iss)
+        enc = iss.Op0, iss.Op1, iss.CRn, iss.CRm, iss.Op2
+
+        name = sysreg_name(enc)
+
+        skip = set()
+        shadow = {
+            #SPRR_CONFIG_EL1,
+            #SPRR_PERM_EL0,
+            #SPRR_PERM_EL1,
+            VMSA_LOCK_EL1,
+            #SPRR_UNK1_EL1,
+            #SPRR_UNK2_EL1,
+            MDSCR_EL1,
+        }
+        ro = {
+            ACC_CFG_EL1,
+            ACC_OVRD_EL1,
+        }
+        xlate = {
+            DC_CIVAC,
+        }
+        for i in range(len(self._bps)):
+            shadow.add(DBGBCRn_EL1(i))
+            shadow.add(DBGBVRn_EL1(i))
+        for i in range(len(self._wps)):
+            shadow.add(DBGWCRn_EL1(i))
+            shadow.add(DBGWVRn_EL1(i))
+
+        value = 0
+        if enc == CYC_OVRD_EL1 and iss.DIR == MSR_DIR.WRITE:
+            if iss.Rt != 31:
+                value = ctx.regs[iss.Rt]
+            self.log(f"Skip: msr {name}, x{iss.Rt} = {value:x}")
+            if value & 1:
+                self.log("Guest is shutting down CPU")
+                self.p.hv_exit_cpu()
+                del self.started_cpus[self.ctx.cpu_id]
+        elif enc in self.sysreg_ro_overrides:
+            value = self.sysreg_ro_overrides[enc]
+            if iss.DIR == MSR_DIR.READ:
+                self.log(f"Virtual: mrs x{iss.Rt}, {name} = {value:x}")
+                if iss.Rt != 31:
+                    ctx.regs[iss.Rt] = value
+            else:
+                if iss.Rt != 31:
+                    value = ctx.regs[iss.Rt]
+                self.log(f"Skip: msr {name}, x{iss.Rt} = {value:x}")
+        elif enc in shadow:
+            if iss.DIR == MSR_DIR.READ:
+                value = self.sysreg[self.ctx.cpu_id].setdefault(enc, 0)
+                self.log(f"Shadow: mrs x{iss.Rt}, {name} = {value:x}")
+                if iss.Rt != 31:
+                    ctx.regs[iss.Rt] = value
+            else:
+                if iss.Rt != 31:
+                    value = ctx.regs[iss.Rt]
+                self.log(f"Shadow: msr {name}, x{iss.Rt} = {value:x}")
+                self.sysreg[self.ctx.cpu_id][enc] = value
+        elif enc in skip or (enc in ro and iss.DIR == MSR_DIR.WRITE):
+            if iss.DIR == MSR_DIR.READ:
+                self.log(f"Skip: mrs x{iss.Rt}, {name} = 0")
+                if iss.Rt != 31:
+                    ctx.regs[iss.Rt] = 0
+            else:
+                if iss.Rt != 31:
+                    value = ctx.regs[iss.Rt]
+                self.log(f"Skip: msr {name}, x{iss.Rt} = {value:x}")
+        else:
+            if iss.DIR == MSR_DIR.READ:
+                enc2 = self.MSR_REDIRECTS.get(enc, enc)
+                value = self.u.mrs(enc2)
+                self.log(f"Pass: mrs x{iss.Rt}, {name} = {value:x} ({sysreg_name(enc2)})")
+                if iss.Rt != 31:
+                    ctx.regs[iss.Rt] = value
+            else:
+                if iss.Rt != 31:
+                    value = ctx.regs[iss.Rt]
+                enc2 = self.MSR_REDIRECTS.get(enc, enc)
+                sys.stdout.flush()
+                if enc in xlate:
+                    value = self.p.hv_translate(value, True, False)
+                self.u.msr(enc2, value, call=self.p.gl2_call)
+                self.log(f"Pass: msr {name}, x{iss.Rt} = {value:x} (OK) ({sysreg_name(enc2)})")
+
+        ctx.elr += 4
+
+        if self.hook_exceptions:
+            self.patch_exception_handling()
+
+        return True
+
+    def handle_impdef(self, ctx):
+        if ctx.esr.ISS == 0x20:
+            return self.handle_msr(ctx, ctx.afsr1)
+
+        code = struct.unpack("<I", self.iface.readmem(ctx.elr_phys, 4))
+        c = ARMAsm(".inst " + ",".join(str(i) for i in code), ctx.elr_phys)
+        insn = "; ".join(c.disassemble())
+
+        self.log(f"IMPDEF exception on: {insn}")
+
+        return False
+
+    def handle_hvc(self, ctx):
+        idx = ctx.esr.ISS
+        if self.sptm_symbols is not None and (
+            idx <= 4 or 0x1c0 <= idx < 0x280 or 0x400 <= idx < 0xac0
+        ):
+            return False
+        if idx == 0:
+            return False
+
+        vector, target = self.vectors[idx]
+        if target is None:
+            self.log(f"EL1: Exception #{vector} with no target")
+            target = 0
+            ok = False
+        else:
+            ctx.elr = target
+            ctx.elr_phys = self.p.hv_translate(target, False, False)
+            ok = True
+
+        if (vector & 3) == EXC.SYNC:
+            spsr = SPSR(self.u.mrs(SPSR_EL12))
+            esr = ESR(self.u.mrs(ESR_EL12))
+            elr = self.u.mrs(ELR_EL12)
+            elr_phys = self.p.hv_translate(elr, False, False)
+            sp_el1 = self.u.mrs(SP_EL1)
+            sp_el0 = self.u.mrs(SP_EL0)
+            far = None
+            if esr.EC == ESR_EC.DABORT or esr.EC == ESR_EC.IABORT:
+                far = self.u.mrs(FAR_EL12)
+                if self.sym(elr)[1] != "com.apple.kernel:_panic_trap_to_debugger":
+                    self.log("Page fault")
+                    return ok
+
+            self.log(f"EL1: Exception #{vector} ({esr.EC!s}) to {self.addr(target)} from {spsr.M.name}")
+            self.log(f"     ELR={self.addr(elr)} (0x{elr_phys:x})")
+            self.log(f"     SP_EL1=0x{sp_el1:x} SP_EL0=0x{sp_el0:x}")
+            if far is not None:
+                self.log(f"     FAR={self.addr(far)}")
+            if elr_phys:
+                self.u.disassemble_at(elr_phys - 4 * 4, 9 * 4, elr - 4 * 4, elr, sym=self.get_sym)
+            if self.sym(elr)[1] == "com.apple.kernel:_panic_trap_to_debugger":
+                self.report_xnu_panic()
+                return False
+            if esr.EC == ESR_EC.UNKNOWN:
+                instr = self.p.read32(elr_phys)
+                if instr == 0xe7ffdeff:
+                    self.log("Debugger break! Trying to decode panic...")
+                    try:
+                        self.decode_dbg_panic()
+                    except:
+                        self.log("Error decoding panic.")
+                    try:
+                        self.bt()
+                    except:
+                        pass
+                    return False
+                return False
+        else:
+            elr = self.u.mrs(ELR_EL12)
+            self.log(f"Guest: {str(EXC(vector & 3))} at {self.addr(elr)}")
+
+        return ok
+
+    def handle_step(self, ctx):
+        # not sure why MDSCR_EL1.SS needs to be disabled here but otherwise
+        # if also SPSR.SS=0 no instruction will be executed after eret
+        # and instead a debug exception is generated again
+        self.u.msr(MDSCR_EL1, MDSCR(MDE=1).value)
+
+        # enable all breakpoints again
+        for i, vaddr in enumerate(self._bps):
+            if vaddr is None:
+                continue
+            self.u.msr(DBGBCRn_EL1(i), DBGBCR(E=1, PMC=0b11, BAS=0xf).value)
+
+        # enable all watchpoints again
+        for i, wpc in enumerate(self._wpcs):
+            self.u.msr(DBGWCRn_EL1(i), wpc)
+
+        return True
+
+    def handle_break(self, ctx):
+        # disable all breakpoints so that we don't get stuck
+        for i in range(5):
+            self.u.msr(DBGBCRn_EL1(i), 0)
+
+        # we'll need to single step to enable these breakpoints again
+        self.u.msr(MDSCR_EL1, MDSCR(SS=1, MDE=1).value)
+        self.ctx.spsr.SS = 1
+
+        if ctx.elr in self._bp_hooks:
+            if self._bp_hooks[ctx.elr](ctx):
+                return True
+
+    def handle_watch(self, ctx):
+        # disable all watchpoints so that we don't get stuck
+        for i in range(len(self._wps)):
+            self.u.msr(DBGWCRn_EL1(i), 0)
+
+        # we'll need to single step to enable these watchpoints again
+        self.u.msr(MDSCR_EL1, MDSCR(SS=1, MDE=1).value)
+        self.ctx.spsr.SS = 1
+
+    def add_hvcall(self, callid, handler):
+        self.hvcall_handlers[callid] = handler
+
+    def handle_brk(self, ctx):
+        iss = ctx.esr.ISS
+        if iss != 0x4242:
+            return self._lower()
+
+        # HV call from EL0/1
+        callid = ctx.regs[0]
+        handler = self.hvcall_handlers.get(callid, None)
+        if handler is None:
+            self.log(f"Undefined HV call #{callid}")
+            return False
+
+        ok = handler(ctx)
+        if ok:
+            ctx.elr += 4
+        return ok
+
+    def handle_dabort(self, ctx):
+        insn = self.p.read32(ctx.elr_phys)
+        far_phys = self.p.hv_translate(ctx.far, True, False)
+
+        if insn & 0x3b200c00 == 0x38200000:
+            page = far_phys & ~0x3fff
+
+            before = self.p.read32(far_phys)
+            self.map_hw(page, page, 0x4000)
+            r0b = self.ctx.regs[0]
+            self.log(f"-ELR={self.ctx.elr:#x} LR={self.ctx.regs[30]:#x}")
+            self.step()
+            self.log(f"+ELR={self.ctx.elr:#x}")
+            r0a = self.ctx.regs[0]
+            self.dirty_maps.set(irange(page, 0x4000))
+            self.pt_update()
+            after = self.p.read32(far_phys)
+            self.log(f"Unhandled atomic: @{far_phys:#x} {before:#x} -> {after:#x} | r0={r0b:#x} -> {r0a:#x}")
+            return True
+
+        if insn & 0x3f000000 == 0x08000000:
+            page = far_phys & ~0x3fff
+            before = self.p.read32(far_phys)
+            self.map_hw(page, page, 0x4000)
+            r0b = self.ctx.regs[0]
+            self.log(f"-ELR={self.ctx.elr:#x} LR={self.ctx.regs[30]:#x}")
+            self.step()
+            self.log(f"+ELR={self.ctx.elr:#x}")
+            r0a = self.ctx.regs[0]
+            self.dirty_maps.set(irange(page, 0x4000))
+            self.pt_update()
+            after = self.p.read32(far_phys)
+            self.log(f"Unhandled exclusive: @{far_phys:#x} {before:#x} -> {after:#x} | r0={r0b:#x} -> {r0a:#x}")
+            return True
+
+    def handle_sync(self, ctx):
+        if ctx.esr.EC == ESR_EC.MSR:
+            return self.handle_msr(ctx)
+
+        if ctx.esr.EC == ESR_EC.IMPDEF:
+            return self.handle_impdef(ctx)
+
+        if ctx.esr.EC == ESR_EC.HVC:
+            return self.handle_hvc(ctx)
+
+        if ctx.esr.EC == ESR_EC.SSTEP_LOWER:
+            return self.handle_step(ctx)
+
+        if ctx.esr.EC == ESR_EC.BKPT_LOWER:
+            return self.handle_break(ctx)
+
+        if ctx.esr.EC == ESR_EC.WATCH_LOWER:
+            return self.handle_watch(ctx)
+
+        if ctx.esr.EC == ESR_EC.BRK:
+            return self.handle_brk(ctx)
+
+        if ctx.esr.EC == ESR_EC.DABORT_LOWER:
+            return self.handle_dabort(ctx)
+
+    def _load_context(self):
+        self._info_data = self.iface.readmem(self.exc_info, ExcInfo.sizeof())
+        self.ctx = ExcInfo.parse(self._info_data)
+        return self.ctx
+
+    def _commit_context(self):
+        new_info = ExcInfo.build(self.ctx)
+        if new_info != self._info_data:
+            self.iface.writemem(self.exc_info, new_info)
+            self._info_data = new_info
+
+    def handle_exception(self, reason, code, info):
+        self.exc_info = info
+        self.exc_reason = reason
+        if reason in (START.EXCEPTION_LOWER, START.EXCEPTION):
+            code = EXC(code)
+        elif reason == START.HV:
+            code = HV_EVENT(code)
+        self.exc_code = code
+        self.is_fault = reason == START.EXCEPTION_LOWER and code in (EXC.SYNC, EXC.SERROR)
+
+        # Nested context switch is handled by the caller
+        if self.switching_context:
+            self.switching_context = False
+            return
+
+        self._in_handler = True
+
+        ctx = self._load_context()
+        self.exc_orig_cpu = self.ctx.cpu_id
+
+        handled = False
+        user_interrupt = False
+        xnu_panic = False
+
+        try:
+            if reason == START.EXCEPTION_LOWER:
+                if code == EXC.SYNC:
+                    handled = self.handle_sync(ctx)
+                elif code == EXC.FIQ:
+                    self.u.msr(CNTV_CTL_EL0, 0)
+                    self.u.print_context(ctx, False, sym=self.get_sym)
+                    handled = True
+            elif reason == START.HV:
+                code = HV_EVENT(code)
+                if code == HV_EVENT.HOOK_VM:
+                    handled = self.handle_vm_hook(ctx)
+                elif code == HV_EVENT.USER_INTERRUPT:
+                    handled = True
+                    user_interrupt = True
+                elif code == HV_EVENT.XNU_PANIC:
+                    handled = True
+                    xnu_panic = True
+                    owner = domain = None
+                    if self.sptm_panic_state_pa:
+                        state = self.iface.readmem(self.sptm_panic_state_pa, 16)
+                        owner = struct.unpack_from("<H", state, 8)[0]
+                        domain = struct.unpack_from("<I", state, 12)[0]
+                    self.log(
+                        f"XNU panic suspended in EL2 "
+                        f"(owner={owner}, domain={domain})"
+                    )
+        except Exception as e:
+            self.log(f"Python exception while handling guest exception:")
+            traceback.print_exc()
+
+        if handled:
+            ret = EXC_RET.HANDLED
+            if self._sigint_pending:
+                self.update_pac_mask()
+                self.log("User interrupt")
+        else:
+            self.log(f"Guest exception: {reason.name}/{code.name}")
+            self.update_pac_mask()
+            self.u.print_context(ctx, self.is_fault, sym=self.get_sym)
+
+        if self._sigint_pending or not handled or user_interrupt or xnu_panic:
+            self._sigint_pending = False
+
+            signal.signal(signal.SIGINT, self.default_sigint)
+            if xnu_panic:
+                self.report_xnu_panic()
+                ret = None
+                while ret is None:
+                    ret = self.run_shell(
+                        "XNU panic suspended. Inspect with context(), bt(), "
+                        "decode_panic_call(), and cpu(). Use cont() to resume "
+                        "XNU explicitly or hv.exit() to request guest exit.",
+                        "XNU panic remains suspended",
+                    )
+                    if ret is None:
+                        self.log(
+                            "XNU panic remains suspended; use cont() or "
+                            "hv.exit() explicitly"
+                        )
+            else:
+                ret = self.run_shell(
+                    "Entering hypervisor shell", "Returning from exception"
+                )
+            signal.signal(signal.SIGINT, self._handle_sigint)
+
+            if ret is None:
+                ret = EXC_RET.HANDLED
+
+        self.pt_update()
+
+        self._commit_context()
+        self.ctx = None
+        self.exc_orig_cpu = None
+        self.p.exit(ret)
+
+        self._in_handler = False
+        if self._sigint_pending:
+            self._handle_sigint()
+
+    def handle_bark(self, reason, code, info):
+        self._in_handler = True
+        self._sigint_pending = False
+
+        signal.signal(signal.SIGINT, self.default_sigint)
+        ret = self.run_shell("Entering panic shell", "Exiting")
+        signal.signal(signal.SIGINT, self._handle_sigint)
+
+        self.p.exit(0)
+
+    def attach_virtio(self, dev, base=None, irq=None, verbose=False):
+        if base is None:
+            base = alloc_mmio_base(self.adt, 0x1000)
+        if irq is None:
+            irq = alloc_aic_irq(self.adt)
+
+        data = dev.config_data
+        data_base = self.u.heap.malloc(len(data))
+        self.iface.writemem(data_base, data)
+
+        config = VirtioConfig.build({
+            "irq": irq,
+            "devid": dev.devid,
+            "feats": dev.feats,
+            "num_qus": dev.num_qus,
+            "data": data_base,
+            "data_len": len(data),
+            "verbose": verbose,
+        })
+
+        config_base = self.u.heap.malloc(len(config))
+        self.iface.writemem(config_base, config)
+
+        name = None
+        for i in range(16):
+            n = "/arm-io/virtio%d" % i
+            if n not in self.adt:
+                name = n
+                break
+        if name is None:
+            raise ValueError("Too many virtios in ADT")
+
+        print(f"Adding {n} @ 0x{base:x}, irq {irq}")
+
+        node = self.adt.create_node(name)
+        node.reg = [Container(addr=node.to_bus_addr(base), size=0x1000)]
+        node.interrupt_parent = getattr(self.adt["/arm-io/aic"], "AAPL,phandle")
+        node.interrupts = (irq,)
+        node.compatible = ["virtio,mmio"]
+
+        self.p.hv_map_virtio(base, config_base)
+        self.add_tracer(irange(base, 0x1000), "VIRTIO", TraceMode.RESERVED)
+
+        dev.base = base
+        dev.hv = self
+        self.virtio_devs[base] = dev
+
+    def handle_virtio(self, reason, code, info):
+        ctx = self.iface.readstruct(info, ExcInfo)
+        self.virtio_ctx = info = self.iface.readstruct(ctx.data, VirtioExcInfo)
+
+        try:
+            handled = self.virtio_devs[info.devbase].handle_exc(info)
+        except:
+            self.log(f"Python exception from within virtio handler")
+            traceback.print_exc()
+            handled = False
+
+        if not handled:
+            signal.signal(signal.SIGINT, self.default_sigint)
+            self.run_shell("Entering hypervisor shell", "Returning")
+            signal.signal(signal.SIGINT, self._handle_sigint)
+
+        self.p.exit(EXC_RET.HANDLED)
+
+    def skip(self):
+        self.ctx.elr += 4
+        self.cont()
+
+    def cont(self):
+        os.kill(os.getpid(), signal.SIGUSR1)
+
+    def _lower(self):
+        if not self.is_fault:
+            print("Cannot lower non-fault exception")
+            return False
+
+        self.u.msr(ELR_EL12, self.ctx.elr)
+        self.u.msr(SPSR_EL12, self.ctx.spsr.value)
+        self.u.msr(ESR_EL12, self.ctx.esr.value)
+        self.u.msr(FAR_EL12, self.ctx.far)
+
+        exc_off = 0x80 * self.exc_code
+
+        if self.ctx.spsr.M == SPSR_M.EL0t:
+            exc_off += 0x400
+        elif self.ctx.spsr.M == SPSR_M.EL1t:
+            pass
+        elif self.ctx.spsr.M == SPSR_M.EL1h:
+            exc_off += 0x200
+        else:
+            print(f"Unknown exception level {self.ctx.spsr.M}")
+            return False
+
+        self.ctx.spsr.M = SPSR_M.EL1h
+        self.ctx.spsr.D = 1
+        self.ctx.spsr.A = 1
+        self.ctx.spsr.I = 1
+        self.ctx.spsr.F = 1
+        self.ctx.elr = self.u.mrs(VBAR_EL12) + exc_off
+
+        return True
+
+    def lower(self, step=False):
+        self.cpu() # Return to exception CPU
+
+        if not self._lower():
+            return
+        elif step:
+            self.step()
+        else:
+            self.cont()
+
+    def step(self):
+        self.u.msr(MDSCR_EL1, MDSCR(SS=1, MDE=1).value)
+        self.ctx.spsr.SS = 1
+        self.p.hv_pin_cpu(self.ctx.cpu_id)
+        self._switch_context()
+        self.p.hv_pin_cpu(0xffffffffffffffff)
+
+    def _switch_context(self, exit=EXC_RET.HANDLED):
+        # Flush current CPU context out to HV
+        self._commit_context()
+        self.exc_info = None
+        self.ctx = None
+
+        self.switching_context = True
+        # Exit out of the proxy
+        self.p.exit(exit)
+        # Wait for next proxy entry
+        self.iface.wait_and_handle_boot()
+        if self.switching_context:
+            raise Exception(f"Failed to switch context")
+
+        # Fetch new context
+        self._load_context()
+
+    def cpu(self, cpu=None):
+        if cpu is None:
+            cpu = self.exc_orig_cpu
+        if cpu == self.ctx.cpu_id:
+            return
+
+        if not self.p.hv_switch_cpu(cpu):
+            raise ValueError(f"Invalid or inactive CPU #{cpu}")
+
+        self._switch_context()
+        if self.ctx.cpu_id != cpu:
+            raise Exception(f"Switching to CPU #{cpu} but ended on #{self.ctx.cpu_id}")
+
+    def add_hw_bp(self, vaddr, hook=None):
+        if None not in self._bps:
+            raise ValueError("Cannot add more HW breakpoints")
+
+        i = self._bps.index(None)
+        cpu_id = self.ctx.cpu_id
+        try:
+            for cpu in self.cpus():
+                self.u.msr(DBGBCRn_EL1(i), DBGBCR(E=1, PMC=0b11, BAS=0xf).value)
+                self.u.msr(DBGBVRn_EL1(i), vaddr)
+        finally:
+            self.cpu(cpu_id)
+        self._bps[i] = vaddr
+        if hook is not None:
+            self._bp_hooks[vaddr] = hook
+
+    def remove_hw_bp(self, vaddr):
+        idx = self._bps.index(vaddr)
+        self._bps[idx] = None
+        cpu_id = self.ctx.cpu_id
+        try:
+            for cpu in self.cpus():
+                self.u.msr(DBGBCRn_EL1(idx), 0)
+                self.u.msr(DBGBVRn_EL1(idx), 0)
+        finally:
+            self.cpu(cpu_id)
+        if vaddr in self._bp_hooks:
+            del self._bp_hooks[vaddr]
+
+    def add_sym_bp(self, name, hook=None):
+        return self.add_hw_bp(self.resolve_symbol(name), hook=hook)
+
+    def remove_sym_bp(self, name):
+        return self.remove_hw_bp(self.resolve_symbol(name))
+
+    def clear_hw_bps(self):
+        for vaddr in self._bps:
+            self.remove_hw_bp(vaddr)
+
+    def add_hw_wp(self, vaddr, bas, lsc):
+        for i, i_vaddr in enumerate(self._wps):
+            if i_vaddr is None:
+                self._wps[i] = vaddr
+                self._wpcs[i] = DBGWCR(E=1, PAC=0b11, BAS=bas, LSC=lsc).value
+                cpu_id = self.ctx.cpu_id
+                try:
+                    for cpu in self.cpus():
+                        self.u.msr(DBGWCRn_EL1(i), self._wpcs[i])
+                        self.u.msr(DBGWVRn_EL1(i), vaddr)
+                finally:
+                    self.cpu(cpu_id)
+                return
+        raise ValueError("Cannot add more HW watchpoints")
+
+    def get_wp_bas(self, vaddr):
+        for i, i_vaddr in enumerate(self._wps):
+            if i_vaddr == vaddr:
+                return self._wpcs[i].BAS
+
+    def remove_hw_wp(self, vaddr):
+        idx = self._wps.index(vaddr)
+        self._wps[idx] = None
+        self._wpcs[idx] = 0
+        cpu_id = self.ctx.cpu_id
+        try:
+            for cpu in self.cpus():
+                self.u.msr(DBGWCRn_EL1(idx), 0)
+                self.u.msr(DBGWVRn_EL1(idx), 0)
+        finally:
+            self.cpu(cpu_id)
+
+    def exit(self):
+        os.kill(os.getpid(), signal.SIGUSR2)
+
+    def reboot(self):
+        print("Hard rebooting the system")
+        self.p.reboot()
+        sys.exit(0)
+
+    def hvc(self, arg):
+        assert 0 <= arg <= 0xffff
+        return 0xd4000002 | (arg << 5)
+
+    def decode_dbg_panic(self):
+        xnutools.decode_debugger_state(self.u, self.ctx)
+
+    def decode_panic_call(self):
+        if (
+            self.exc_reason == START.HV
+            and self.exc_code == HV_EVENT.XNU_PANIC
+            and not self.ctx.regs[0]
+        ):
+            # The panic wrapper moves the format string and va_list to x2/x3.
+            xnutools.decode_panic(self.u, self.ctx.regs[2], self.ctx.regs[3])
+        else:
+            xnutools.decode_panic_call(self.u, self.ctx)
+
+    def report_xnu_panic(self):
+        """Best-effort panic report which must never block the debug shell."""
+        self.log("Panic! Trying to decode panic...")
+
+        try:
+            self.log(
+                f"Panic context: ELR={self.addr(self.ctx.elr)} "
+                f"LR={self.addr(self.ctx.regs[30])}"
+            )
+        except Exception:
+            self.log(
+                f"Panic context: ELR=0x{self.ctx.elr:x} "
+                f"LR=0x{self.ctx.regs[30]:x} (symbolization failed)"
+            )
+
+        try:
+            self.decode_panic_call()
+        except Exception:
+            self.log("Error decoding panic string:")
+            traceback.print_exc()
+
+        try:
+            self.bt()
+        except Exception:
+            self.log("Error decoding panic backtrace:")
+            traceback.print_exc()
+
+    def context(self):
+        f = f" (orig: #{self.exc_orig_cpu})" if self.ctx.cpu_id != self.exc_orig_cpu else ""
+        print(f"  == On CPU #{self.ctx.cpu_id}{f} ==")
+        print(f"  Reason: {self.exc_reason.name}/{self.exc_code.name}")
+        self.u.print_context(self.ctx, self.is_fault, sym=self.get_sym)
+
+    def bt(self, frame=None, lr=None):
+        if frame is None:
+            frame = self.ctx.regs[29]
+        if lr is None:
+            lr = self.unpac(self.ctx.elr) + 4
+
+        print("Stack trace:")
+        frames = set()
+        while frame:
+            if frame in frames:
+                print("Stack loop detected!")
+                break
+            frames.add(frame)
+            print(f" - {self.addr(lr - 4)}")
+            lrp = self.p.hv_translate(frame + 8)
+            fpp = self.p.hv_translate(frame)
+            if not fpp:
+                break
+            lr = self.unpac(self.p.read64(lrp))
+            frame = self.p.read64(fpp)
+
+    def cpus(self):
+        for i in sorted(self.started_cpus):
+            self.cpu(i)
+            yield i
+
+    def patch_exception_handling(self):
+        if self.ctx.cpu_id != 0:
+            return
+
+        if self.want_vbar is not None:
+            vbar = self.want_vbar
+        else:
+            vbar = self.u.mrs(VBAR_EL12)
+
+        if vbar == self.vbar_el1:
+            return
+
+        if vbar == 0:
+            return
+
+        if self.u.mrs(SCTLR_EL12) & 1:
+            vbar_phys = self.p.hv_translate(vbar, False, False)
+            if vbar_phys == 0:
+                self.log(f"VBAR vaddr 0x{vbar:x} translation failed!")
+                if self.vbar_el1 is not None:
+                    self.want_vbar = vbar
+                    self.u.msr(VBAR_EL12, self.vbar_el1)
+                return
+        else:
+            if vbar & (1 << 63):
+                self.log(f"VBAR vaddr 0x{vbar:x} without translation enabled")
+                if self.vbar_el1 is not None:
+                    self.want_vbar = vbar
+                    self.u.msr(VBAR_EL12, self.vbar_el1)
+                return
+
+            vbar_phys = vbar
+
+        if self.want_vbar is not None:
+            self.want_vbar = None
+            self.u.msr(VBAR_EL12, vbar)
+
+        self.log(f"New VBAR paddr: 0x{vbar_phys:x}")
+
+        #for i in range(16):
+        for i in [0, 3, 4, 7, 8, 11, 12, 15]:
+            idx = 0
+            addr = vbar_phys + 0x80 * i
+            orig = self.p.read32(addr)
+            if (orig & 0xfc000000) != 0x14000000:
+                self.log(f"Unknown vector #{i}:\n")
+                self.u.disassemble_at(addr, 16)
+            else:
+                idx = len(self.vectors)
+                delta = orig & 0x3ffffff
+                if delta == 0:
+                    target = None
+                    self.log(f"Vector #{i}: Loop\n")
+                else:
+                    target = (delta << 2) + vbar + 0x80 * i
+                    self.log(f"Vector #{i}: 0x{target:x}\n")
+                self.vectors.append((i, target))
+                self.u.disassemble_at(addr, 16)
+            self.p.write32(addr, self.hvc(idx))
+
+        self.p.dc_cvau(vbar_phys, 0x800)
+        self.p.ic_ivau(vbar_phys, 0x800)
+
+        self.vbar_el1 = vbar
+
+    def set_logfile(self, fd):
+        self.print_tracer.log_file = fd
+        self.iface.tty_log = fd
+
+    def init(self):
+        self.adt = load_adt(self.u.get_adt())
+        self.iodev = self.p.iodev_whoami()
+        self.tba = self.u.ba.copy()
+        self.device_addr_tbl = self.adt.build_addr_lookup()
+        self.print_tracer = trace.PrintTracer(self, self.device_addr_tbl)
+
+        # disable unused USB iodev early so interrupts can be reenabled in hv_init()
+        for iodev in IODEV:
+            if iodev >= IODEV.USB0 and iodev != self.iodev:
+                self.verbose_print(f"Disable iodev {iodev!s}")
+                self.p.iodev_set_usage(iodev, 0)
+
+        print("Initializing hypervisor over iodev %s" % self.iodev)
+        self.p.hv_init()
+
+        self.iface.set_handler(START.EXCEPTION_LOWER, EXC.SYNC, self.handle_exception)
+        self.iface.set_handler(START.EXCEPTION_LOWER, EXC.IRQ, self.handle_exception)
+        self.iface.set_handler(START.EXCEPTION_LOWER, EXC.FIQ, self.handle_exception)
+        self.iface.set_handler(START.EXCEPTION_LOWER, EXC.SERROR, self.handle_exception)
+        self.iface.set_handler(START.EXCEPTION, EXC.FIQ, self.handle_exception)
+        self.iface.set_handler(START.HV, HV_EVENT.USER_INTERRUPT, self.handle_exception)
+        self.iface.set_handler(START.HV, HV_EVENT.HOOK_VM, self.handle_exception)
+        self.iface.set_handler(START.HV, HV_EVENT.VTIMER, self.handle_exception)
+        self.iface.set_handler(START.HV, HV_EVENT.WDT_BARK, self.handle_bark)
+        self.iface.set_handler(START.HV, HV_EVENT.CPU_SWITCH, self.handle_exception)
+        self.iface.set_handler(START.HV, HV_EVENT.VIRTIO, self.handle_virtio)
+        self.iface.set_handler(START.HV, HV_EVENT.PANIC, self.handle_bark)
+        self.iface.set_handler(START.HV, HV_EVENT.XNU_PANIC, self.handle_exception)
+        self.iface.set_event_handler(EVENT.MMIOTRACE, self.handle_mmiotrace)
+        self.iface.set_event_handler(EVENT.IRQTRACE, self.handle_irqtrace)
+
+        # Map MMIO ranges as HW by default
+        mmio_ranges = list(self.adt["/arm-io"].ranges)
+        print(f"Registering {len(mmio_ranges)} MMIO ranges")
+        for r in mmio_ranges:
+            self.verbose_print(
+                f"Mapping MMIO range: {r.parent_addr:#x} .. "
+                f"{r.parent_addr + r.size:#x}"
+            )
+            self.add_tracer(irange(r.parent_addr, r.size), "HW", TraceMode.OFF)
+
+        hcr = HCR(self.u.mrs(HCR_EL2))
+        if self.novm:
+            hcr.VM = 0
+            hcr.AMO = 0
+        else:
+            hcr.TACR = 1
+        hcr.TVM = 0
+        hcr.FMO = 1
+        hcr.IMO = 0
+        hcr.TTLBOS = 1
+        self.u.msr(HCR_EL2, hcr.value)
+
+        # Trap dangerous things
+        hacr = HACR(0)
+        if not self.novm:
+            #hacr.TRAP_CPU_EXT = 1
+            #hacr.TRAP_SPRR = 1
+            # Route raw-mode GXF save/restore accesses to the target-side shadows.
+            if self.u.cpu_features.m4_locked_sysregs:
+                hacr.TRAP_GXF = 1
+            hacr.TRAP_CTRR = 1
+            hacr.TRAP_EHID = 1
+            hacr.TRAP_HID = 1
+            hacr.TRAP_ACC = 1
+            hacr.TRAP_IPI = 1
+            hacr.TRAP_SERROR_INFO = 1 # M1RACLES mitigation
+            hacr.TRAP_PM = 1
+        self.u.msr(HACR_EL2, hacr.value)
+
+        # enable and route debug exceptions to EL2
+        mdcr = MDCR(0)
+        mdcr.TDE = 1
+        mdcr.TDA = 1
+        mdcr.TDOSA = 1
+        mdcr.TDRA = 1
+        self.u.msr(MDCR_EL2, mdcr.value)
+        self.u.msr(MDSCR_EL1, MDSCR(MDE=1).value)
+
+        # Enable AMX
+        amx_ctl = AMX_CONFIG(self.u.mrs(AMX_CONFIG_EL1))
+        amx_ctl.EN_EL1 = 1
+        self.u.msr(AMX_CONFIG_EL1, amx_ctl.value)
+
+        # Set guest AP keys
+        self.u.msr(VMKEYLO_EL2, 0x4E7672476F6E6147)
+        self.u.msr(VMKEYHI_EL2, 0x697665596F755570)
+        self.u.msr(APSTS_EL12, 1)
+
+        self.map_vuart()
+
+        # ACTLR depends on the CPU part
+        part = MIDR(self.u.mrs(MIDR_EL1)).PART
+        actlr_el12 = ACTLR_EL12 if part >= MIDR_PART.T8110_BLIZZARD else ACTLR_EL12_PRE
+
+        actlr = ACTLR(self.u.mrs(actlr_el12))
+        actlr.EnMDSB = 1
+        self.u.msr(actlr_el12, actlr.value)
+
+        self.setup_adt()
+
+    def map_vuart(self):
+        node = base = self.adt["/arm-io/uart0"]
+        base = node.get_reg(0)[0]
+
+        zone = irange(base, 0x4000)
+        irq = node.interrupts[0]
+        self.p.hv_map_vuart(base, irq, self.iodev)
+        self.add_tracer(zone, "VUART", TraceMode.RESERVED)
+
+    def map_essential(self):
+        # Things we always map/take over, for the hypervisor to work
+        _pmgr = {}
+
+        def wh(base, off, data, width):
+            self.log(f"PMGR W {base:x}+{off:x}:{width} = 0x{data:x}: Dangerous write")
+            self.p.mask32(base + off, 0x3ff, (data | 0xf) & ~(0x80000400))
+            _pmgr[base + off] = (data & 0xfffffc0f) | ((data & 0xf) << 4)
+
+        def rh(base, off, width):
+            data = self.p.read32(base + off)
+            ret = _pmgr.setdefault(base + off, data)
+            self.log(f"PMGR R {base:x}+{off:x}:{width} = 0x{data:x} -> 0x{ret:x}")
+            return ret
+
+        # When the proxy is on the debugusb link there is no ATC PHY to protect
+        # and the index would go negative (ie, ATC-3_USB)
+        hook_devs = ["UART0"]
+        if self.iodev >= IODEV.USB0:
+            idx = self.iodev - IODEV.USB0
+            hook_devs += [f"ATC{idx}_USB", f"ATC{idx}_USB_AON"]
+
+        pmgr = self.adt["/arm-io/pmgr"]
+        dev_by_name = {dev.name: dev for dev in pmgr.devices}
+        dev_by_id = {self.adt.pmgr_dev_get_id(dev): dev for dev in pmgr.devices}
+
+        pmgr_hooks = []
+
+        def hook_pmgr_dev(dev):
+            addr = self.adt.pmgr_dev_get_addr(dev)
+            pmgr_hooks.append(addr)
+            for idx in self.adt.pmgr_dev_get_parents(dev):
+                if idx in dev_by_id:
+                    hook_pmgr_dev(dev_by_id[idx])
+
+        for name in hook_devs:
+            dev = dev_by_name[name]
+            hook_pmgr_dev(dev)
+
+        pmgr0_start = pmgr.get_reg(0)[0]
+
+        for addr in pmgr_hooks:
+            self.map_hook(addr, 4, write=wh, read=rh)
+            #TODO : turn into a real tracer
+            self.add_tracer(irange(addr, 4), "PMGR HACK", TraceMode.RESERVED)
+
+        pg_overrides = {
+            0x23d29c05c: 0xc000000,
+            0x23d29c044: 0xc000000,
+        }
+
+        for addr in pg_overrides:
+            self.map_hook(addr, 4, read=lambda base, off, width: pg_overrides[base + off])
+            self.add_tracer(irange(addr, 4), "PMGR HACK", TraceMode.RESERVED)
+
+        cpu_hack = [
+            # 0x210e20020,
+            # 0x211e20020,
+            # 0x212e20020,
+        ]
+
+        def wh(base, off, data, width):
+            if isinstance(data, list):
+                data = data[0]
+            self.log(f"CPU W {base:x}+{off:x}:{width} = 0x{data:x}: Dangerous write")
+
+        for addr in cpu_hack:
+            self.map_hook(addr, 8, write=wh)
+            self.add_tracer(irange(addr, 8), "CPU HACK", TraceMode.RESERVED)
+
+        def cpu_state_rh(base, off, width):
+            data = ret = self.p.read64(base + off)
+            die = base // 0x20_0000_0000
+            cluster = (base >> 24) & 0xf
+            cpu = (base >> 20) & 0xf
+            for i, j in self.started_cpus.items():
+                if j == (die, cluster, cpu):
+                    break
+            else:
+                ret &= ~0xff
+            self.log(f"CPU STATE R {base:x}+{off:x}:{width} = 0x{data:x} -> 0x{ret:x}")
+            return ret
+
+        def cpustart_wh(base, off, data, width):
+            self.log(f"CPUSTART W {base:x}+{off:x}:{width} = 0x{data:x}")
+            if off >= 8:
+                assert width == 32
+                die = base // 0x20_0000_0000
+                cluster = (off - 8) // 4
+                for i in range(32):
+                    if data & (1 << i):
+                        self.start_secondary(die, cluster, i)
+                        cpu_state = 0x210050100 | (die << 27) | (cluster << 24) | (i << 20)
+                        self.map_hook(cpu_state, 8, read=cpu_state_rh)
+                        self.add_tracer(irange(addr, 8), "CPU STATE HACK", TraceMode.RESERVED)
+
+        die_count = self.adt["/arm-io"].die_count if hasattr(self.adt["/arm-io"], "die-count") else 1
+
+        for die in range(0, die_count):
+            chip_id = self.u.adt["/chosen"].chip_id
+            if chip_id in (0x8103, 0x6000, 0x6001, 0x6002):
+                cpu_start = 0x54000 + die * 0x20_0000_0000
+            elif chip_id in (0x8112, 0x8122, 0x8132, 0x8140, 0x8142, 0x6030):
+                cpu_start = 0x34000 + die * 0x20_0000_0000
+            elif chip_id in (0x6020, 0x6021, 0x6022):
+                cpu_start = 0x28000 + die * 0x20_0000_0000
+            elif chip_id in (0x6031, 0x6034, 0x6040, 0x6041, 0x6050, 0x6051):
+                cpu_start = 0x88000 + die * 0x20_0000_0000
+            else:
+                self.log("CPUSTART unknown for this SoC!")
+                break
+
+            zone = irange(pmgr0_start + cpu_start, 0x20)
+            self.map_hook(pmgr0_start + cpu_start, 0x20, write=cpustart_wh)
+            self.add_tracer(zone, "CPU_START", TraceMode.RESERVED)
+
+        if self.u.cpu_features.m4_locked_sysregs:
+
+            def rvbar_rh(base, off, width):
+                ret = self.entry & ~0xfff | 1
+                self.log(f"RVBAR R {base:x}+{off:x}:{width} -> 0x{ret:x}")
+                return ret
+
+            for cpu in self.adt["cpus"]:
+                addr, _ = cpu.cpu_impl_reg
+                zone = irange(addr, 4)
+                self.map_hook(addr, 4, read=rvbar_rh)
+                self.add_tracer(zone, "RVBAR", TraceMode.RESERVED)
+
+    def start_secondary(self, die, cluster, cpu):
+        self.log(f"Starting guest secondary {die}:{cluster}:{cpu}")
+
+        for node in list(self.adt["cpus"]):
+            if ((die << 11) | (cluster << 8) | cpu) == node.reg:
+                break
+        else:
+            self.log("CPU not found!")
+            return
+
+        secondary_entry = self.secondary_start_entry
+        secondary_args = self.secondary_start_args
+
+        if secondary_entry is not None:
+            entry = secondary_entry
+        elif not self.u.cpu_features.m4_locked_sysregs:
+            entry = self.p.read64(node.cpu_impl_reg[0]) & 0xfffffffffff
+        else:
+            entry = self.entry & ~0xfff
+        index = node.cpu_id
+        self.log(f" CPU #{index}: RVBAR = {entry:#x}")
+
+        self.sysreg[index] = {}
+        self.started_cpus[index] = (die, cluster, cpu)
+        if secondary_args is not None:
+            self.p.hv_start_secondary(index, entry, *secondary_args)
+        else:
+            self.p.hv_start_secondary(index, entry)
+
+    def setup_adt(self):
+        self.adt["product"].product_name += " on Graviton hypervisor"
+        self.adt["product"].product_description += " on Graviton hypervisor"
+        soc_name = "Virtual " + self.adt["product"].product_soc_name + " on Graviton hypervisor"
+        self.adt["product"].product_soc_name = soc_name
+
+        # change default serial to uart0 instead of UART-via-dockchannel
+        # to re-enable XNU serial output for newer macOS versions
+        self.adt["defaults"].serial_device = getattr(self.adt["/arm-io/uart0"], "AAPL,phandle")
+
+        adt_candidates = 0
+        adt_removed = 0
+
+        if self.iodev >= IODEV.USB0:
+            idx = self.iodev - IODEV.USB0
+            for prefix in ("/arm-io/dart-usb%d",
+                           "/arm-io/atc-phy%d",
+                           "/arm-io/usb-drd%d",
+                           "/arm-io/acio%d",
+                           "/arm-io/acio-cpu%d",
+                           "/arm-io/acio-phy-cpu%d",
+                           "/arm-io/dart-acio%d",
+                           "/arm-io/apciec%d",
+                           "/arm-io/dart-apciec%d",
+                           "/arm-io/apciec%d-piodma",
+                           "/arm-io/i2c0/hpmBusManager/hpm%d",
+                           "/arm-io/i2c0/hpmBusManager1/hpm%d",
+                           "/arm-io/i2c3/hpmBusManager0/hpm%d",
+                           "/arm-io/nub-spmi-a0/hpm%d",
+                           "/arm-io/atc%d-dpxbar",
+                           "/arm-io/atc%d-dpphy",
+                           "/arm-io/atc%d-dpin0",
+                           "/arm-io/atc%d-dpin1",
+                           "/arm-io/atc%d-dpin2",
+                           "/arm-io/atc%d-dpin3",
+                           "/arm-io/atc-phy%d",
+                          ):
+                name = prefix % idx
+                adt_candidates += 1
+                self.verbose_print(f"Removing ADT node {name}")
+                try:
+                    del self.adt[name]
+                except KeyError:
+                    pass
+                else:
+                    adt_removed += 1
+
+        if self.wdt_cpu is not None:
+            name = f"/cpus/cpu{self.wdt_cpu}"
+            adt_candidates += 1
+            self.verbose_print(f"Removing ADT node {name}")
+            try:
+                del self.adt[name]
+            except KeyError:
+                pass
+            else:
+                adt_removed += 1
+
+        if not self.smp:
+            for cpu in list(self.adt["cpus"]):
+                if cpu.state != "running":
+                    adt_candidates += 1
+                    self.verbose_print(f"Removing ADT node {cpu._path}")
+                    try:
+                        del self.adt["cpus"][cpu.name]
+                    except KeyError:
+                        pass
+                    else:
+                        adt_removed += 1
+
+        if adt_candidates:
+            print(
+                f"ADT pruning: removed {adt_removed} of "
+                f"{adt_candidates} candidate nodes"
+            )
+
+    def set_bootargs(self, boot_args):
+        if "-v" in boot_args.split():
+            self.tba.video.display = 0
+        else:
+            self.tba.video.display = 1
+        print(f"Setting boot arguments to {boot_args!r}")
+        self.tba.cmdline = boot_args
+
+    def unmap_carveouts(self):
+        print(f"Unmapping TZ carveouts...")
+        carveout_p = self.p.mcc_get_carveouts()
+        while True:
+            base = self.p.read64(carveout_p)
+            size = self.p.read64(carveout_p + 8)
+            if not base:
+                break
+            print(f"  Unmap [{base:#x}..{base + size - 1:#x}]")
+            self.del_tracer(irange(base, size), "RAM-LOW")
+            self.del_tracer(irange(base, size), "RAM-HIGH")
+            carveout_p += 16
+
+    def enable_time_stealing(self):
+        self.p.hv_set_time_stealing(True)
+
+    def disable_time_stealing(self):
+        self.p.hv_set_time_stealing(False)
+
+
+    def load_raw(self, image, entryoffset=0x800, use_xnu_symbols=False, vmin=0):
+        sepfw_start, sepfw_length = self.u.adt["chosen"]["memory-map"].SEPFW
+        tc_start, tc_size = self.u.adt["chosen"]["memory-map"].TrustCache
+        if hasattr(self.u.adt["chosen"]["memory-map"], "preoslog"):
+            preoslog_start, preoslog_size = self.u.adt["chosen"]["memory-map"].preoslog
+        else:
+            preoslog_size = 0
+
+        image_size = align(len(image))
+        sepfw_off = image_size
+        image_size += align(sepfw_length)
+        preoslog_off = image_size
+        image_size += preoslog_size
+        self.bootargs_off = image_size
+        bootargs_size = 0x4000
+        image_size += bootargs_size
+
+        print(f"Total region size: 0x{image_size:x} bytes")
+
+        self.phys_base = phys_base = guest_base = self.u.heap_top
+        self.ram_base = self.phys_base & ~0xffffffff
+        self.ram_size = self.u.ba.mem_size_actual
+        guest_base += 16 << 20 # ensure guest starts within a 16MB aligned region of mapped RAM
+        self.adt_base = guest_base
+        self.adt_alloc_size = align(self.u.ba.devtree_size) + 0x4000
+        guest_base += self.adt_alloc_size
+        tc_base = guest_base
+        guest_base += align(tc_size)
+        self.guest_base = guest_base
+        mem_top = self.u.ba.phys_base + self.u.ba.mem_size
+        mem_size = mem_top - phys_base
+
+        print(f"Physical memory: 0x{phys_base:x} .. 0x{mem_top:x}")
+        print(f"Guest region start: 0x{guest_base:x}")
+
+        self.entry = guest_base + entryoffset
+
+        print(f"Mapping guest physical memory...")
+        self.add_tracer(irange(self.ram_base, self.u.ba.phys_base - self.ram_base), "RAM-LOW", TraceMode.OFF)
+        self.add_tracer(irange(phys_base, self.u.ba.mem_size_actual - phys_base + self.ram_base), "RAM-HIGH", TraceMode.OFF)
+        self.unmap_carveouts()
+
+        print(f"Loading kernel image (0x{len(image):x} bytes)...")
+        self.u.compressed_writemem(guest_base, image, True)
+        self.p.dc_cvau(guest_base, len(image))
+        self.p.ic_ivau(guest_base, len(image))
+
+        print(f"Copying SEPFW (0x{sepfw_length:x} bytes)...")
+        self.p.memcpy8(guest_base + sepfw_off, sepfw_start, sepfw_length)
+
+        print(f"Copying TrustCache (0x{tc_size:x} bytes)...")
+        self.p.memcpy8(tc_base, tc_start, tc_size)
+
+        if hasattr(self.u.adt["chosen"]["memory-map"], "preoslog"):
+            print(f"Copying preoslog (0x{preoslog_size:x} bytes)...")
+            self.p.memcpy8(guest_base + preoslog_off, preoslog_start, preoslog_size)
+
+        print(f"Adjusting addresses in ADT...")
+        self.adt["chosen"]["memory-map"].SEPFW = (guest_base + sepfw_off, sepfw_length)
+        self.adt["chosen"]["memory-map"].TrustCache = (tc_base, tc_size)
+        self.adt["chosen"]["memory-map"].DeviceTree = (self.adt_base, self.adt_alloc_size)
+        self.adt["chosen"]["memory-map"].BootArgs = (guest_base + self.bootargs_off, bootargs_size)
+        if hasattr(self.u.adt["chosen"]["memory-map"], "preoslog"):
+            self.adt["chosen"]["memory-map"].preoslog = (guest_base + preoslog_off, preoslog_size)
+        if hasattr(self.u.adt["chosen"]["memory-map"], "Kernel_mach__header"):
+            self.adt["chosen"]["memory-map"].Kernel_mach__header = (guest_base, 0)
+
+        def remove_oslog(node):
+            names = node.segment_names.split(";")
+            try:
+                idx = names.index("__OS_LOG")
+            except ValueError:
+                return
+            print(f"Removing __OS_LOG from {node.name}")
+            names = names[:idx] + names[idx + 1:]
+            node.segment_names = ";".join(names)
+            node.segment_ranges = node.segment_ranges[:idx * 32] + node.segment_ranges[32 + idx * 32: ]
+
+        for node in self.adt["/arm-io"]:
+            if hasattr(node, "segment_names"):
+                remove_oslog(node)
+            for nub in node:
+                if hasattr(nub, "segment_names"):
+                    remove_oslog(nub)
+
+        print(f"Setting up bootargs at 0x{guest_base + self.bootargs_off:x}...")
+
+        self.tba.mem_size = mem_size
+        self.tba.phys_base = phys_base
+        self.tba.virt_base = 0xfffffe0010000000 + (phys_base & (32 * 1024 * 1024 - 1))
+        self.tba.devtree = self.adt_base - phys_base + self.tba.virt_base
+        self.tba.devtree_size = self.adt_alloc_size
+        self.tba.top_of_kernel_data = guest_base + image_size
+
+        if use_xnu_symbols == True:
+            self.sym_offset = vmin - guest_base + self.tba.phys_base - self.tba.virt_base
+
+        if self.tba.revision <= 1:
+            self.iface.writemem(guest_base + self.bootargs_off, BootArgs_r1.build(self.tba))
+        elif self.tba.revision == 2:
+            self.iface.writemem(guest_base + self.bootargs_off, BootArgs_r2.build(self.tba))
+        elif self.tba.revision == 3:
+            self.iface.writemem(guest_base + self.bootargs_off, BootArgs_r3.build(self.tba))
+
+        if not self.u.cpu_features.m4_locked_sysregs:
+            print("Setting secondary CPU RVBARs...")
+            rvbar = self.entry & ~0xfff
+            for cpu in self.adt["cpus"]:
+                if cpu.state == "running":
+                    continue
+                addr, size = cpu.cpu_impl_reg
+                print(f"  {cpu.name}: [0x{addr:x}] = 0x{rvbar:x}")
+                self.p.write64(addr, rvbar)
+
+    def _load_macho_symbols(self):
+        self.symbol_dict = self.macho.symbols
+        self.symbols = [(v, k) for k, v in self.macho.symbols.items()]
+        self.symbols.sort()
+
+    def load_macho(self, data, symfile=None):
+        if isinstance(data, str):
+            data = open(data, "rb")
+
+        self.xnu_mode = True
+
+        self.macho = macho = MachO(data)
+        if "com.apple.kernel" in macho.subfiles:
+            macho.add_fileset_symbols("com.apple.kernel")
+        if symfile is not None:
+            if isinstance(symfile, str):
+                symfile = open(symfile, "rb")
+            syms = MachO(symfile)
+            macho.add_symbols("com.apple.kernel", syms)
+
+        self._load_macho_symbols()
+
+        def load_hook(data, segname, size, fileoff, dest):
+            if segname != "__TEXT_EXEC":
+                return data
+
+            print(f"Patching segment {segname}...")
+
+            a = array.array("I", data)
+
+            output = []
+
+            p = 0
+            while (p := data.find(b"\x20\x00", p)) != -1:
+                if (p & 3) != 2:
+                    p += 1
+                    continue
+
+                opcode = a[p // 4]
+                inst = self.hvc((opcode & 0xffff))
+                off = fileoff + (p & ~3)
+                if off >= 0xbfcfc0:
+                    print(f"  0x{off:x}: 0x{opcode:04x} -> hvc 0x{opcode:x} (0x{inst:x})")
+                    a[p // 4] = inst
+                p += 4
+
+            print("Done.")
+            return a.tobytes()
+
+        def load_hook_m3(data, segname, size, fileoff, dest):
+            if segname != "__TEXT_EXEC":
+                return data
+
+            inst = 0xd503201f # noop
+            print(f"Patching segment {segname}...")
+
+            a = array.array("I", data)
+
+            # search for msr instructons with following system regs:
+            # - AGTCNTRDIR_EL12 (s3_4_c15_c14_6)
+            # - AHCR_EL2 (s3_4_c15_c12_1)
+            p = 0
+            while (p := data.find(b"\x1c\xd5", p)) != -1:
+                if (p & 3) != 2:
+                    p += 1
+                    continue
+
+                # mask source register from msr opcode
+                opcode = a[p // 4] & ~0x1f
+                if opcode == 0xd51cfec0 or opcode == 0xd51cfc20:
+                    off = fileoff + (p & ~3)
+                    if off >= 0xbfcfc0:
+                        print(f"  0x{off:x}: 0x{opcode:04x} -> noop(0x{inst:x})")
+                        a[p // 4] = inst
+                p += 4
+
+            # search for mrs instructons with following system regs:
+            # - AHCR_EL2 (s3_4_c15_c12_1)
+            p = 0
+            while (p := data.find(b"\x3c\xd5", p)) != -1:
+                if (p & 3) != 2:
+                    p += 1
+                    continue
+
+                # mask source register from msr opcode
+                opcode = a[p // 4] & ~0x1f
+                if opcode == 0xd53cfc20:
+                    off = fileoff + (p & ~3)
+                    if off >= 0xbfcfc0:
+                        print(f"  0x{off:x}: 0x{opcode:04x} -> noop(0x{inst:x})")
+                        a[p // 4] = inst
+                p += 4
+
+            print("Done.")
+            return a.tobytes()
+
+        def load_hook_m4(data, segname, size, fileoff, dest):
+            if segname not in ("__TEXT_EXEC", "__TEXT_BOOT_EXEC"):
+                return data
+
+            nop = 0xd503201f
+            print(f"Patching segment {segname}...")
+
+            a = array.array("I", data)
+            seg_vmaddr = macho.vmin + dest
+
+            # genter -> HVC to allow us to catch SPTM entry calls
+            p = 0
+            while (p := data.find(b"\x20\x00", p)) != -1:
+                if (p & 3) != 2:
+                    p += 1
+                    continue
+                opcode = a[p // 4]
+                if opcode == 0x00201420:
+                    # The dispatch ABI is entirely carried in x16.
+                    a[p // 4] = self.hvc(0)
+                elif opcode == 0x00201424:
+                    # genter #SPTM_GENTER_XNU_PANIC_BEGIN
+                    a[p // 4] = self.hvc(4)
+                p += 4
+
+            hvc_sysregs = {}
+
+            def sysreg_opcode(read, op0, op1, crn, crm, op2):
+                opcode = 0xd5300000 if read else 0xd5100000
+                return (
+                    opcode
+                    | (op0 << 19)
+                    | (op1 << 16)
+                    | (crn << 12)
+                    | (crm << 8)
+                    | (op2 << 5)
+                )
+
+            # Route locked PMCR0 accesses through the target-side model.
+            if self.u.cpu_features.m4_locked_sysregs:
+                hvc_sysregs.update({
+                    0xd519f000: 0x380,
+                    0xd539f000: 0x3c0,
+                })
+            # These CLPC sysregs are undefined at EL1 when Apple sysregs are locked.
+            # Lower counter reads to CNTPCT and route other accesses to EL2.
+            clpc_regs = [
+                (3, 7, 15, 0, 3),   # CORE_PERF0
+                (3, 7, 15, 1, 3),   # CORE_PERF_ENABLE0
+                (3, 7, 15, 2, 3),   # CORE_PERF1
+                (3, 7, 15, 3, 3),   # CORE_PERF_ENABLE1
+                (3, 7, 15, 4, 3),   # CORE_PERF2
+                (3, 7, 15, 5, 3),   # CORE_PERF_ENABLE2
+                (3, 7, 15, 6, 3),   # CORE_PERF3
+                (3, 7, 15, 7, 3),   # CORE_PERF_ENABLE3
+                (3, 7, 15, 8, 3),   # CORE_PERF4
+                (3, 7, 15, 9, 3),   # CORE_PERF_ENABLE4
+                (3, 7, 15, 10, 3),  # CORE_PERF5
+                (3, 7, 15, 11, 3),  # CORE_PERF_ENABLE5
+                (3, 7, 15, 12, 3),  # CORE_PERF6
+                (3, 7, 15, 13, 3),  # CORE_PERF_ENABLE6
+                (3, 7, 15, 14, 3),  # CORE_PERF7
+                (3, 7, 15, 15, 3),  # CORE_PERF_ENABLE7
+                (3, 7, 15, 5, 0),   # CORE_PERF_CTRL2
+                (3, 1, 15, 8, 3),   # CORE_ACC0
+                (3, 1, 15, 9, 3),   # CORE_ACC1
+                (3, 1, 15, 10, 3),  # CORE_ACC2
+                (3, 1, 15, 11, 3),  # CORE_ACC3
+                (3, 1, 15, 12, 3),  # CORE_ACC4
+                (3, 1, 15, 0, 3),   # MEM_STALL_CFG0
+                (3, 1, 15, 1, 3),   # MEM_STALL_CFG1
+                (3, 1, 15, 2, 3),   # MEM_STALL_CFG2
+            ]
+            clpc_counter_sysregs = set()
+            for reg_index, encoding in enumerate(clpc_regs):
+                for is_read in (False, True):
+                    is_counter = (
+                        (reg_index < 16 and not (reg_index & 1)) or
+                        17 <= reg_index <= 21
+                    )
+                    if is_read and is_counter:
+                        clpc_counter_sysregs.add(
+                            sysreg_opcode(True, *encoding)
+                        )
+                        continue
+                    operation = reg_index * 2 + int(is_read)
+                    hvc_sysregs[sysreg_opcode(is_read, *encoding)] = (
+                        0x400 + (operation << 5)
+                    )
+
+            hvc_sysregs.update({
+                0xd53ef1a0: 0x1c0,  # mrs SPRR_PERM_EL0
+                0xd51ef1a0: 0x1e0,  # msr SPRR_PERM_EL0
+                0xd53ef1c0: 0x200,  # mrs SPRR_PERM_EL1
+                0xd51ef1c0: 0x220,  # msr SPRR_PERM_EL1
+            })
+
+            # Route undefined ObjC breakpoint registers through the C shadows.
+            hvc_sysregs.update({
+                0xd51ef080: 0xa40,  # msr S3_6_C15_C0_4
+                0xd53ef080: 0xa60,  # mrs S3_6_C15_C0_4
+                0xd51ef0a0: 0xa80,  # msr S3_6_C15_C0_5
+                0xd53ef0a0: 0xaa0,  # mrs S3_6_C15_C0_5
+            })
+
+            # NOP writes to guarded impdef and SME control registers.
+            nop_msr = [
+                0xd51cf100,   # msr KERNKEYLO_EL1   (s3_4_c15_c1_0)
+                0xd51cf120,   # msr KERNKEYHI_EL1   (s3_4_c15_c1_1)
+                0xd51cfdc0,   # msr s3_4_c15_c13_6  (Apple PAC key)
+                0xd51cfde0,   # msr s3_4_c15_c13_7  (Apple PAC key)
+                0xd519f1a0,   # msr AGTCNTRDIR_EL1  (s3_1_c15_c1_5)
+                0xd51cfec0,   # msr AGTCNTRDIR_EL12 (s3_4_c15_c14_6)
+                0xd51cf180,   # msr AMX_CTL_EL1     (s3_4_c15_c1_4)
+                0xd519f740,   # msr alternate PMCR1 (s3_1_c15_c7_2)
+                0xd51c12a0,   # msr SMPRIMAP_EL2    (s3_4_c1_c2_5)
+                0xd51cfc00,   # msr guarded c12 state (s3_4_c15_c12_0)
+                0xd519fd80,   # msr Apple physical timer ctl (s3_1_c15_c13_4)
+                0xd51df1c0,   # msr guarded impdef (s3_5_c15_c1_6)
+                0xd51df2c0,   # msr WATCHDOGDIAG0 (s3_5_c15_c2_6)
+                0xd51cffc0,   # msr JCTL_EL0       (s3_4_c15_c15_6)
+                0xd51ef300,   # msr SPRR_UMPRR_EL1 (s3_6_c15_c3_0)
+            ]
+            for word_index, instruction in enumerate(a):
+                opcode = instruction & ~0x1f
+                if opcode in clpc_counter_sysregs:
+                    rt = instruction & 0x1f
+                    a[word_index] = (
+                        sysreg_opcode(True, 3, 3, 14, 0, 1) | rt
+                    )
+                    continue
+                if opcode == 0xd53ef300:
+                    # Avoid an EL2 round trip for each page-policy read.
+                    rt = instruction & 0x1f
+                    a[word_index] = 0xaa1f03e0 | rt  # mov xRt, xzr
+                    continue
+                if opcode in hvc_sysregs:
+                    rt = instruction & 0x1f
+                    a[word_index] = self.hvc(hvc_sysregs[opcode] | rt)
+                    continue
+                if opcode in nop_msr:
+                    a[word_index] = nop
+
+            print("Done.")
+            return a.tobytes()
+
+        chip_id = self.u.adt["/chosen"].chip_id
+        if chip_id in (0x8122, 0x6030, 0x6031, 0x6032, 0x6034):
+            image = macho.prepare_image(load_hook_m3, verbose=self.verbose)
+        elif self.u.cpu_features.m4_locked_sysregs:
+            image = macho.prepare_image(load_hook_m4, verbose=self.verbose)
+        else:
+            image = macho.prepare_image(verbose=self.verbose)
+        self.load_raw(image, entryoffset=(macho.entry - macho.vmin), use_xnu_symbols=self.xnu_mode and symfile is not None, vmin=macho.vmin)
+
+        if self.u.cpu_features.m4_locked_sysregs:
+            writable_segments = [
+                cmd.args for cmd in macho.get_cmds(MachOLoadCmdType.SEGMENT_64)
+                if cmd.args.initprot.PROT_WRITE
+            ]
+            if not writable_segments:
+                raise RuntimeError("Mach-O has no writable segment after its protected prefix")
+
+            writable_start = min(seg.vmaddr for seg in writable_segments)
+            ro_start = self.guest_base
+            ro_end = self.guest_base + writable_start - macho.vmin
+            if ro_end <= ro_start or (ro_start & 0xfff) or (ro_end & 0xfff):
+                raise RuntimeError(
+                    f"Guest AMCC read-only range is not page-aligned: "
+                    f"0x{ro_start:x}..0x{ro_end:x}"
+                )
+
+            self.sysreg_ro_overrides.update({
+                self.AMCC_RORGN_BEGIN: ro_start,
+                self.AMCC_RORGN_END: ro_end - 0x1000,
+            })
+            print(
+                f"Guest AMCC read-only range: 0x{ro_start:x}..0x{ro_end:x} "
+                "(virtualized)"
+            )
+
+    @staticmethod
+    def _der_read(data, off=0):
+        b0 = data[off]
+        off += 1
+        if (b0 & 0x1f) == 0x1f:
+            val = 0
+            while True:
+                b = data[off]
+                off += 1
+                val = (val << 7) | (b & 0x7f)
+                if not (b & 0x80):
+                    break
+            tag = (b0, val)
+        else:
+            tag = b0
+        l = data[off]
+        off += 1
+        if l & 0x80:
+            n = l & 0x7f
+            l = int.from_bytes(data[off:off + n], "big")
+            off += n
+        return tag, data[off:off + l], off + l
+
+    @classmethod
+    def _der_children(cls, body):
+        out = []
+        off = 0
+        while off < len(body):
+            t, v, off = cls._der_read(body, off)
+            out.append((t, v))
+        return out
+
+    @classmethod
+    def _maybe_unwrap_im4p(cls, data):
+        if len(data) < 16 or data[0] != 0x30:
+            return None, data
+        try:
+            _, body, _ = cls._der_read(data, 0)
+            kids = cls._der_children(body)
+            if kids and kids[0] == (0x16, b"IMG4"):
+                kids = cls._der_children(kids[1][1])
+            if kids and kids[0] == (0x16, b"IM4P") and len(kids) >= 4:
+                return kids[1][1].decode("ascii"), kids[3][1]
+        except Exception:
+            pass
+        return None, data
+
+    @classmethod
+    def _parse_im4m_dict(cls, body):
+        res = {}
+        for _, entry_body in cls._der_children(body):
+            _, seq_body, _ = cls._der_read(entry_body, 0)
+            kids = cls._der_children(seq_body)
+            if len(kids) != 2:
+                continue
+            key = kids[0][1].decode("ascii", errors="replace")
+            val_tag, val_body = kids[1]
+            if val_tag == 0x31:
+                res[key] = cls._parse_im4m_dict(val_body)
+            else:
+                res[key] = val_body
+        return res
+
+    @classmethod
+    def _extract_im4m_manp(cls, data):
+        _, body, _ = cls._der_read(data, 0)
+        kids = cls._der_children(body)
+        if kids and kids[0] == (0x16, b"IMG4"):
+            for tag, val in kids:
+                if tag == 0xa0:
+                    _, body, _ = cls._der_read(val, 0)
+                    kids = cls._der_children(body)
+                    break
+        if not kids or kids[0] != (0x16, b"IM4M") or len(kids) < 3:
+            return None
+        man = cls._parse_im4m_dict(kids[2][1])
+        return man.get("MANB", {}).get("MANP")
+
+    def _write_bootargs(self):
+        if self.tba.revision <= 1:
+            self.iface.writemem(self.guest_base + self.bootargs_off, BootArgs_r1.build(self.tba))
+        elif self.tba.revision == 2:
+            self.iface.writemem(self.guest_base + self.bootargs_off, BootArgs_r2.build(self.tba))
+        elif self.tba.revision == 3:
+            self.iface.writemem(self.guest_base + self.bootargs_off, BootArgs_r3.build(self.tba))
+
+    def _patch_cl4_code(self, code_bytes):
+        a = array.array("I", code_bytes)
+        nop = 0xd503201f
+
+        def sysreg_opcode(read, op0, op1, crn, crm, op2):
+            base = 0xd5300000 if read else 0xd5100000
+            return base | (op0 << 19) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5)
+
+        gl1_to_el1 = {}
+        gl1_pairs = [
+            ((3, 6, 15, 10, 1), (3, 0, 13, 0, 4)),  # TPIDR_GL1 -> TPIDR_EL1
+            ((3, 6, 15, 10, 2), (3, 0, 12, 0, 0)),  # VBAR_GL1  -> VBAR_EL1
+            ((3, 6, 15, 10, 3), (3, 0,  4, 0, 0)),  # SPSR_GL1  -> SPSR_EL1
+            ((3, 6, 15, 10, 5), (3, 0,  5, 2, 0)),  # ESR_GL1   -> ESR_EL1
+            ((3, 6, 15, 10, 6), (3, 0,  4, 0, 1)),  # ELR_GL1   -> ELR_EL1
+            ((3, 6, 15, 10, 7), (3, 0,  6, 0, 0)),  # FAR_GL1   -> FAR_EL1
+            ((3, 6, 15,  0, 1), (3, 0,  5, 1, 1)),  # AFSR1_GL1 -> AFSR1_EL1
+        ]
+        for gl1, el1 in gl1_pairs:
+            for is_read in (False, True):
+                gl1_to_el1[sysreg_opcode(is_read, *gl1)] = sysreg_opcode(is_read, *el1)
+
+        aspsr_rd = sysreg_opcode(True,  3, 6, 15, 10, 4)
+        aspsr_wr = sysreg_opcode(False, 3, 6, 15, 10, 4)
+
+        hvc_sysregs = {
+            0xd53ef1a0: 0x1c0,  # mrs SPRR_PERM_EL0
+            0xd51ef1a0: 0x1e0,  # msr SPRR_PERM_EL0
+            0xd53ef1c0: 0x200,  # mrs SPRR_PERM_EL1
+            0xd51ef1c0: 0x220,  # msr SPRR_PERM_EL1
+        }
+
+        nop_msr = {
+            0xd51cf100,   # msr KERNKEYLO_EL1   (s3_4_c15_c1_0)
+            0xd51cf120,   # msr KERNKEYHI_EL1   (s3_4_c15_c1_1)
+            0xd51cfdc0,   # msr s3_4_c15_c13_6  (Apple PAC key)
+            0xd51cfde0,   # msr s3_4_c15_c13_7  (Apple PAC key)
+            0xd519f1a0,   # msr AGTCNTRDIR_EL1  (s3_1_c15_c1_5)
+            0xd51cfec0,   # msr AGTCNTRDIR_EL12 (s3_4_c15_c14_6)
+            0xd51cf180,   # msr AMX_CTL_EL1     (s3_4_c15_c1_4)
+            0xd519f740,   # msr alternate PMCR1 (s3_1_c15_c7_2)
+            0xd51c12a0,   # msr SMPRIMAP_EL2    (s3_4_c1_c2_5)
+            0xd51cfc00,   # msr guarded c12 state (s3_4_c15_c12_0)
+            0xd519fd80,   # msr Apple physical timer ctl (s3_1_c15_c13_4)
+            0xd51df1c0,   # msr guarded impdef (s3_5_c15_c1_6)
+            0xd51df2c0,   # msr WATCHDOGDIAG0 (s3_5_c15_c2_6)
+            0xd51cffc0,   # msr JCTL_EL0       (s3_4_c15_c15_6)
+            0xd51ef300,   # msr SPRR_UMPRR_EL1 (s3_6_c15_c3_0)
+        }
+
+        stats = {"gl1": 0, "aspsr": 0, "genter": 0, "gexit": 0, "sprr": 0, "nop": 0}
+        for i, insn in enumerate(a):
+            if (insn & 0xfffffc00) == 0x00201400:
+                if insn == 0x00201400:
+                    a[i] = 0xd69f03e0  # gexit -> eret
+                    stats["gexit"] += 1
+                    continue
+                if (insn & 0xfffffc20) == 0x00201420:
+                    imm = insn & 0x1f
+                    a[i] = self.hvc(imm)
+                    stats["genter"] += 1
+                    continue
+            op = insn & ~0x1f
+            rt = insn & 0x1f
+            if op in gl1_to_el1:
+                a[i] = gl1_to_el1[op] | rt
+                stats["gl1"] += 1
+            elif op == aspsr_rd or op == 0xd53ef300:
+                a[i] = 0xaa1f03e0 | rt  # mov xRt, xzr
+                stats["aspsr"] += 1
+            elif op == aspsr_wr:
+                a[i] = nop
+                stats["aspsr"] += 1
+            elif op in hvc_sysregs:
+                a[i] = self.hvc(hvc_sysregs[op] | rt)
+                stats["sprr"] += 1
+            elif op in nop_msr:
+                a[i] = nop
+                stats["nop"] += 1
+
+        print(f"Patched cL4 kernel code: {stats}")
+        return a.tobytes()
+
+    def load_exclave(self, bundle_path, trustcache_path, catalog_path):
+        with open(bundle_path, "rb") as f:
+            raw = f.read()
+        if raw[8:12] in (b"BUND", b"DNUB"):
+            bundle = bytearray(raw)
+        else:
+            fourcc, payload = self._maybe_unwrap_im4p(raw)
+            if fourcc is None or payload[8:12] not in (b"BUND", b"DNUB"):
+                raise RuntimeError("Expected raw BUND or IM4P/IMG4 ExclaveCore bundle")
+            print(f"Unwrapped ExclaveCore bundle ({fourcc}, 0x{len(payload):x} bytes)")
+            bundle = bytearray(payload)
+
+        # Locate the Type-4 BUND DER configuration in the bundle.
+        marker = bundle.find(b"__MACHO__TEXTOFF")
+        if marker < 0:
+            raise RuntimeError("Could not find Type-4 BUND DER metadata in ExclaveCore bundle")
+        der_off = None
+        for cand in range(max(0, marker - 0x4000), marker):
+            if bundle[cand] == 0x30 and bundle[cand + 1] in (0x82, 0x83):
+                n = bundle[cand + 1] & 0x7f
+                l = int.from_bytes(bundle[cand + 2:cand + 2 + n], "big")
+                if cand + 2 + n + l > marker and cand + 2 + n + l <= len(bundle):
+                    der_off = cand
+                    break
+        if der_off is None:
+            raise RuntimeError("Could not locate DER sequence start in ExclaveCore bundle")
+
+        _, der_body, _ = self._der_read(bundle, der_off)
+        top_kids = self._der_children(der_body)
+        # Component entries are in the 5th sequence (index 4).
+        data_offs, le_offs, le_ends = [], [], []
+        kern_hdr_off = None
+        kern_text_sz = 0
+        for _, comp_body in self._der_children(top_kids[4][1]):
+            comp_kids = self._der_children(comp_body)
+            kv = {}
+            for _, pair_body in self._der_children(comp_kids[1][1]):
+                pk = self._der_children(pair_body)
+                k = pk[0][1].decode("ascii")
+                if pk[1][0] == 2:
+                    v = int.from_bytes(pk[1][1], "big")
+                else:
+                    v = pk[1][1].decode("ascii", errors="replace")
+                kv[k] = v
+            if kv.get("__COMPONENTNAME") == "kernel":
+                kern_hdr_off = kv["__MACHOHEADEROFF"]
+                kern_text_sz = kv["__MACHO__TEXTSZ"]
+            if "__MACHO__DATAOFF" in kv:
+                data_offs.append(kv["__MACHO__DATAOFF"])
+            if "__MACHO__LINKEDITOFF" in kv:
+                le_offs.append(kv["__MACHO__LINKEDITOFF"])
+                le_ends.append(kv["__MACHO__LINKEDITOFF"] + kv.get("__MACHO__LINKEDITSZ", 0))
+            if "__MACHO__PDATAOFF" in kv:
+                le_ends.append(kv["__MACHO__PDATAOFF"] + kv.get("__MACHO__PDATASZ", 0))
+
+        rx_off = 0
+        rw_off = min(data_offs)
+        le_off = min(le_offs)
+        ro_off = max(le_ends)
+        bund_end = align(len(bundle))
+        if len(bundle) < bund_end:
+            bundle.extend(b"\x00" * (bund_end - len(bundle)))
+
+        # Parse kernel Mach-O header to get CL4-virt and CL4-entry.
+        magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<8I", bundle, kern_hdr_off)
+        assert magic == 0xfeedfacf, f"Bad cL4 kernel Mach-O magic {magic:#x}"
+        pos = kern_hdr_off + 32
+        cl4_virt = None
+        cl4_entry = None
+        for _ in range(ncmds):
+            cmd, cmdsize = struct.unpack_from("<2I", bundle, pos)
+            if cmd == 0x19:
+                segname, vmaddr, vmsize = struct.unpack_from("<16s2Q", bundle, pos + 8)
+                if segname.startswith(b"__TEXT\x00"):
+                    cl4_virt = vmaddr
+            elif cmd == 0x05:
+                regs = struct.unpack_from("<33Q", bundle, pos + 16)
+                cl4_entry = regs[32]
+            pos += cmdsize
+        assert cl4_virt is not None and cl4_entry is not None
+
+        # Patch cL4 kernel executable code (*_GL1 -> *_EL1, genter -> hvc, gexit -> eret).
+        bundle[0:kern_text_sz] = self._patch_cl4_code(bytes(bundle[0:kern_text_sz]))
+
+        cursor = align(self.tba.top_of_kernel_data)
+        bund_pa = cursor
+        cursor += bund_end
+        dummy_pa = cursor
+        cursor += 0x4000
+
+        print(f"Loading ExclaveCore bundle at 0x{bund_pa:x} (0x{bund_end:x} bytes)...")
+        print(f"  CL4-rx: 0x{bund_pa + rx_off:x} (0x{rw_off - rx_off:x})")
+        print(f"  CL4-rw: 0x{bund_pa + rw_off:x} (0x{le_off - rw_off:x})")
+        print(f"  CL4-le: 0x{bund_pa + le_off:x} (0x{ro_off - le_off:x})")
+        print(f"  CL4-ro: 0x{bund_pa + ro_off:x} (0x{bund_end - ro_off:x})")
+        print(f"  CL4-virt: 0x{cl4_virt:x}, CL4-entry: 0x{cl4_entry:x}, CL4-dummypage: 0x{dummy_pa:x}")
+
+        self.u.compressed_writemem(bund_pa, bytes(bundle), True)
+        self.p.dc_cvau(bund_pa, bund_end)
+        self.p.ic_ivau(bund_pa, bund_end)
+        self.p.memset8(dummy_pa, 0, 0x4000)
+
+        mm = self.adt["chosen"]["memory-map"]
+        def set_mm_region(name, addr, size):
+            mm._properties[name] = struct.pack("<2Q", addr, size)
+            mm._types.pop(name, None)
+
+        set_mm_region("CL4-rx", bund_pa + rx_off, rw_off - rx_off)
+        set_mm_region("CL4-rw", bund_pa + rw_off, le_off - rw_off)
+        set_mm_region("CL4-le", bund_pa + le_off, ro_off - le_off)
+        set_mm_region("CL4-ro", bund_pa + ro_off, bund_end - ro_off)
+        set_mm_region("CL4-entry", cl4_entry, 0)
+        set_mm_region("CL4-virt", cl4_virt, 0)
+        set_mm_region("CL4-dummypage", dummy_pa, 0x4000)
+
+        # Populate /chosen/exclave-memory-map, /chosen/exclave-misc, and entropy.
+        chosen = self.adt["chosen"]
+        if "cl4-entropy" not in chosen._properties:
+            chosen._properties["cl4-entropy"] = secrets.token_bytes(0xc0)
+            chosen._types.pop("cl4-entropy", None)
+        if "exclaves-enabled" not in self.adt["product"]._properties:
+            self.adt["product"]._properties["exclaves-enabled"] = struct.pack("<I", 1)
+            self.adt["product"]._types.pop("exclaves-enabled", None)
+
+        try:
+            emm = chosen["exclave-memory-map"]
+        except KeyError:
+            emm = ADTNode(path="/chosen/", parent=chosen)
+            emm._properties["name"] = "exclave-memory-map"
+            chosen._children.append(emm)
+
+        for child_name, path in (
+            ("ExclaveOSIntegrityCatalog", catalog_path),
+            ("ExclaveOSTrustCache", trustcache_path),
+        ):
+            if not path:
+                continue
+            with open(path, "rb") as f:
+                raw_file = f.read()
+            fourcc, payload = self._maybe_unwrap_im4p(raw_file)
+            pa = cursor
+            cursor += align(len(payload))
+            tag_desc = f" ({fourcc})" if fourcc else ""
+            print(f"Loading {child_name}{tag_desc} at 0x{pa:x} (0x{len(payload):x} bytes)...")
+            self.u.compressed_writemem(pa, payload, True)
+            child = ADTNode(path="/chosen/exclave-memory-map/", parent=emm)
+            child._properties["name"] = child_name
+            child._properties["range"] = struct.pack("<2Q", pa, len(payload))
+            child._properties["flags"] = struct.pack("<I", 0)
+            emm._children.append(child)
+
+        try:
+            emisc = chosen["exclave-misc"]
+        except KeyError:
+            emisc = ADTNode(path="/chosen/", parent=chosen)
+            emisc._properties["name"] = "exclave-misc"
+            chosen._children.append(emisc)
+        emisc._properties["bootargstring"] = self.tba.cmdline.encode("ascii") + b"\x00"
+        emisc._types.pop("bootargstring", None)
+
+        self.tba.top_of_kernel_data = cursor
+        self._write_bootargs()
+
+    def populate_manifest_love(self):
+        try:
+            mp = self.adt["chosen"]["manifest-properties"]
+        except KeyError:
+            return
+        if "love" in mp._properties:
+            return
+        try:
+            lpol_addr, lpol_size = self.adt["chosen"]["boot-object-manifests"].lpol
+        except (KeyError, AttributeError):
+            return
+        raw_lpol = self.iface.readmem(lpol_addr, lpol_size)
+        manp = self._extract_im4m_manp(raw_lpol)
+        if not manp or "love" not in manp:
+            return
+        love = manp["love"]
+        mp._properties["love"] = love
+        mp._types.pop("love", None)
+        print(f"Populated /chosen/manifest-properties/love = {love.decode('ascii', errors='replace')}")
+
+    def update_pac_mask(self):
+        tcr = TCR(self.u.mrs(TCR_EL12))
+        valid_bits = (1 << (64 - tcr.T1SZ)) - 1
+        self.pac_mask = 0xffffffffffffffff & ~valid_bits
+        valid_bits = (1 << (64 - tcr.T0SZ)) - 1
+        self.user_pac_mask = 0xffffffffffffffff & ~valid_bits
+
+    def unpac(self, v):
+        if v & (1 << 55):
+            return v | self.pac_mask
+        else:
+            return v & ~self.user_pac_mask
+
+    def load_system_map(self, path):
+        # Assume Linux
+        self.sym_offset = 0
+        self.xnu_mode = False
+        self.symbols = []
+        self.symbol_dict = {}
+        with open(path) as fd:
+            for line in fd.readlines():
+                addr, t, name = line.split()
+                addr = int(addr, 16)
+                self.symbols.append((addr, name))
+                self.symbol_dict[name] = addr
+        self.symbols.sort()
+
+    def add_kext_symbols(self, kext, demangle=False):
+        info_plist = plistlib.load(open(f"{kext}/Contents/Info.plist", "rb"))
+        identifier = info_plist["CFBundleIdentifier"]
+        name = info_plist["CFBundleName"]
+        macho = MachO(open(f"{kext}/Contents/MacOS/{name}", "rb"))
+        self.macho.add_symbols(identifier, macho, demangle=demangle)
+        self._load_macho_symbols()
+
+    def _handle_sigint(self, signal=None, stack=None):
+        self._sigint_pending = True
+        self.interrupt()
+
+    def interrupt(self):
+        if self._in_handler:
+            return
+
+        # Kick the proxy to break out of the hypervisor
+        self.iface.dev.write(b"!")
+
+    def run_script(self, path):
+        new_locals = runpy.run_path(path, init_globals=self.shell_locals, run_name="<hv_script>")
+        self.shell_locals.clear()
+        self.shell_locals.update(new_locals)
+
+    def run_code(self, code):
+        exec(code, self.shell_locals)
+
+    def start(self):
+        other_iodevs = [iodev for iodev in IODEV if iodev != self.iodev]
+        if self.verbose:
+            print("Disabling other iodevs...")
+        else:
+            print(f"Disabling {len(other_iodevs)} other iodevs...")
+        for iodev in other_iodevs:
+            self.verbose_print(f" - {iodev!s}")
+            self.p.iodev_set_usage(iodev, 0)
+
+        print("Doing essential MMIO remaps...")
+        self.map_essential()
+
+        print("Updating page tables...")
+        self.pt_update()
+
+        adt_blob = self.adt.build()
+        print(f"Uploading ADT (0x{len(adt_blob):x} bytes)...")
+        assert len(adt_blob) <= align(self.u.ba.devtree_size)
+        self.iface.writemem(self.adt_base, adt_blob)
+
+        if self.sptm_symbols is not None:
+            self.sptm_panic_state_pa = self.p.hv_sptm_init(
+                self.adt_base, *self.sptm_symbols
+            )
+
+        print("Improving logo...")
+        self.p.fb_improve_logo()
+
+        print("Shutting down framebuffer...")
+        self.p.fb_shutdown(True)
+
+        print("Enabling SPRR...")
+        self.u.msr(SPRR_CONFIG_EL1, 1)
+
+        print("Enabling GXF...")
+        self.u.msr(GXF_CONFIG_EL1, 1)
+
+        entry = self.start_entry if self.start_entry is not None else self.entry
+        args = self.start_args
+        if args is None:
+            args = (self.guest_base + self.bootargs_off,)
+
+        print(f"Jumping to entrypoint at 0x{entry:x}")
+
+        self.iface.dev.timeout = None
+        self.default_sigint = signal.signal(signal.SIGINT, self._handle_sigint)
+
+        set_sigquit_stackdump_handler()
+
+        if self.wdt_cpu is not None:
+            self.p.hv_wdt_start(self.wdt_cpu)
+        # Does not return
+
+        self.started = True
+        for cpu_node in list(self.adt["cpus"]):
+            if cpu_node.state == "running":
+                break
+        self.started_cpus[cpu_node.cpu_id] = (getattr(cpu_node, "die_id", 0), cpu_node.cluster_id, cpu_node.cpu_id)
+        self.sysreg[cpu_node.cpu_id] = {}
+        self.p.hv_start(entry, *args)
+
+from .. import trace

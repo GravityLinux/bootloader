@@ -6,14 +6,14 @@ sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 import struct
 from construct import *
 
-from m1n1.setup import *
-from m1n1.shell import run_shell
-from m1n1 import asm
-from m1n1.hw.dart import DART
-from m1n1.fw.dcp.client import DCPClient
-from m1n1.fw.dcp.manager import DCPManager
-from m1n1.fw.dcp.ipc import ByRef
-from m1n1.proxyutils import RegMonitor
+from graviton.setup import *
+from graviton.shell import run_shell
+from graviton import asm
+from graviton.hw.dart import DART
+from graviton.fw.dcp.client import DCPClient
+from graviton.fw.dcp.manager import DCPManager
+from graviton.fw.dcp.ipc import ByRef
+from graviton.proxyutils import RegMonitor
 
 disp_name = "/arm-io/disp0"
 

@@ -73,17 +73,17 @@ if any((args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_cat
         (args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)):
     parser.error("--exclave-bundle, --exclave-trustcache and --exclave-integrity-catalog must be used together")
 
-from m1n1.proxy import *
-from m1n1.proxyutils import *
-from m1n1.utils import *
-from m1n1.shell import run_shell
-from m1n1.sysreg import *
-from m1n1.hv import HV
-from m1n1.hv.virtio import Virtio9PTransport
-from m1n1.hw.pmu import PMU
+from graviton.proxy import *
+from graviton.proxyutils import *
+from graviton.utils import *
+from graviton.shell import run_shell
+from graviton.sysreg import *
+from graviton.hv import HV
+from graviton.hv.virtio import Virtio9PTransport
+from graviton.hw.pmu import PMU
 
 iface = UartInterface()
-p = M1N1Proxy(iface, debug=False)
+p = GravitonProxy(iface, debug=False)
 bootstrap_port(iface, p)
 u = ProxyUtils(p, heap_size=128 * 1024 * 1024)
 

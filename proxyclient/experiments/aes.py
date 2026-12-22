@@ -3,10 +3,10 @@ import sys, pathlib
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 
-from m1n1.setup import *
-from m1n1.shell import run_shell
-from m1n1.hw.dart import DART
-from m1n1.hw.aes import *
+from graviton.setup import *
+from graviton.shell import run_shell
+from graviton.hw.dart import DART
+from graviton.hw.aes import *
 
 def aes_set_custom_key(
     aes,

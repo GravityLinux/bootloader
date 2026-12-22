@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-from m1n1.hv import TraceMode
-from m1n1.hw.dwc3 import XhciRegs, Dwc3CoreRegs, PipehandlerRegs
-from m1n1.hw.atc import Usb2PhyRegs, AtcPhyRegs
-from m1n1.trace import ADTDevTracer
-from m1n1.utils import *
+from graviton.hv import TraceMode
+from graviton.hw.dwc3 import XhciRegs, Dwc3CoreRegs, PipehandlerRegs
+from graviton.hw.atc import Usb2PhyRegs, AtcPhyRegs
+from graviton.trace import ADTDevTracer
+from graviton.utils import *
 
 
 class PhyTracer(ADTDevTracer):
