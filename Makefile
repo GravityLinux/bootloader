@@ -207,9 +207,10 @@ BUILD_OBJS := $(patsubst %,build/%,$(OBJECTS))
 BUILD_FP_OBJS := $(patsubst %,build/%,$(FP_OBJECTS))
 BUILD_RUST_LIB := $(patsubst %,build/%,$(RUST_LIB))
 BUILD_ALL_OBJS := $(BUILD_OBJS) $(BUILD_FP_OBJS) $(BUILD_RUST_LIB)
-NAME := m1n1
-TARGET := m1n1.macho
-TARGET_RAW := m1n1.bin
+NAME := graviton
+TARGET := graviton.macho
+TARGET_RAW := graviton.bin
+TARGET_COMPAT := m1n1.bin
 
 DEPDIR := build/.deps
 
@@ -217,7 +218,7 @@ DEPDIR := build/.deps
 all: build/$(TARGET) build/$(TARGET).gz \
      build/$(NAME)-96.macho build/$(NAME)-96.macho.gz \
      build/$(NAME)-128.macho build/$(NAME)-128.macho.gz \
-     build/$(TARGET_RAW)
+     build/$(TARGET_RAW) build/$(TARGET_COMPAT)
 clean:
 	rm -rf build/* build/.deps
 format:
@@ -254,13 +255,13 @@ build/%.o: src/%.c build-tag build-cfg
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(CC) -c $(CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-# special target for usage by m1n1.loadobjs
+# special target for usage by graviton.loadobjs
 invoke_cc:
 	$(QUIET)$(CC) -c $(CFLAGS) -Isrc -o $(OBJFILE) $(CFILE)
 
-build/$(NAME).elf: $(BUILD_ALL_OBJS) m1n1-raw.ld
+build/$(NAME).elf: $(BUILD_ALL_OBJS) graviton.ld
 	$(QUIET)echo "  LD    $@"
-	$(QUIET)$(LD) -T m1n1-raw.ld $(LDFLAGS) -o $@ $(BUILD_ALL_OBJS)
+	$(QUIET)$(LD) -T graviton.ld $(LDFLAGS) -o $@ $(BUILD_ALL_OBJS)
 
 EXEC_POOL_SIZE ?= 128M
 
@@ -286,14 +287,19 @@ build/$(NAME).bin: build/$(NAME).elf
 	$(QUIET)$(OBJCOPY) -O binary --strip-debug $< $@
 
 else
-build/$(NAME)-asahi.bin: build/$(NAME).elf
+build/$(NAME)-nologo.bin: build/$(NAME).elf
 	$(QUIET)echo "  RAW   $@"
 	$(QUIET)$(OBJCOPY) -O binary --strip-debug $< $@
 
-build/$(NAME).bin: build/$(NAME)-asahi.bin build/$(LOGO).logo
+build/$(NAME).bin: build/$(NAME)-nologo.bin build/$(LOGO).logo
 	$(QUIET)echo "  RAW   $@"
 	$(QUIET)cat $^ > $@
 endif
+
+# Compatibility copy for tools and packaging still expecting build/m1n1.bin
+build/$(TARGET_COMPAT): build/$(TARGET_RAW)
+	$(QUIET)echo "  CP    $@"
+	$(QUIET)cp $< $@
 
 .INTERMEDIATE: build-tag build-cfg
 build-tag src/../build/build_tag.h &:
@@ -332,6 +338,7 @@ build/%.rgba: data/%.png
 build/%.logo: build/%_256.rgba build/%_128.rgba
 	$(QUIET)echo "  PAYLOAD $@"
 	$(QUIET)mkdir -p "$(dir $@)"
+	@# Keep legacy m1n1_logo_256128 magic until shipped installers parse graviton_logo_256128.
 	$(QUIET)echo -n "m1n1_logo_256128" > $@
 	$(QUIET)cat $^ >> $@
 

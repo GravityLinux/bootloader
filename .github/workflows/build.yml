@@ -36,7 +36,8 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: m1n1
+          name: graviton
           path: |
-            build/m1n1.macho
+            build/graviton.macho
+            build/graviton.bin
             build/m1n1.bin
