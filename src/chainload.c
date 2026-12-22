@@ -28,7 +28,7 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
 
     printf("chainload: Preparing image...\n");
 
-    // m1n1 variables
+    // Graviton variables
     for (size_t i = 0; i < var_cnt; i++)
         image_size += strlen(vars[i]) + 1;
 
@@ -79,7 +79,7 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
 
     void *new_image = malloc(image_size + stub_size);
 
-    // Copy m1n1
+    // Copy Graviton
     memcpy(new_image, image, size);
 
     // Add vars
@@ -150,7 +150,7 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
     next_stage.args[1] = (u64)new_image;
     next_stage.args[2] = new_base;
     next_stage.args[3] = image_size;
-    next_stage.args[4] = new_base + 0x800; // m1n1 entrypoint
+    next_stage.args[4] = new_base + 0x800; // Graviton entrypoint
     next_stage.restore_logo = false;
 
     return 0;

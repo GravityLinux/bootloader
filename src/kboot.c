@@ -51,7 +51,7 @@ static u64 kernel_end = 0;
 static char *chosen_params[MAX_CHOSEN_PARAMS][2];
 static char *uboot_config[MAX_UBOOT_CONFIGS][2];
 
-extern const char *const m1n1_version;
+extern const char *const graviton_version;
 
 int dt_set_gpu(void *dt);
 
@@ -314,8 +314,9 @@ static int dt_set_chosen(void)
                     strlen(os_firmware.string) + 1))
         bail("FDT: couldn't set asahi,os-fw-version\n");
 
-    if (fdt_setprop(dt, node, "asahi,m1n1-stage2-version", m1n1_version, strlen(m1n1_version) + 1))
-        bail("FDT: couldn't set asahi,m1n1-stage2-version\n");
+    if (fdt_setprop(dt, node, "gravity,graviton-stage2-version", graviton_version,
+                    strlen(graviton_version) + 1))
+        bail("FDT: couldn't set gravity,graviton-stage2-version\n");
 
     if (dt_set_rng_seed_sep(node)) {
         if (dt_set_rng_seed_adt(node))
@@ -3367,15 +3368,15 @@ static int dt_setup_mtd_phram(void)
     // init memory backed iodev for console log
     logbuf.buffer = (void *)top_of_memory_alloc(LOGBUF_SIZE);
     if (!logbuf.buffer)
-        bail("FDT: failed to allocate m1n1 log buffer\n");
+        bail("FDT: failed to allocate Graviton log buffer\n");
 
     snprintf(node_name, sizeof(node_name), "flash@%lx", (u64)logbuf.buffer);
     node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)logbuf.buffer, SZ_16K);
 
     if (node > 0) {
-        int ret = fdt_setprop_string(dt, node, "label", "m1n1_stage2.log");
+        int ret = fdt_setprop_string(dt, node, "label", "graviton_stage2.log");
         if (ret)
-            bail("FDT: failed to setup m1n1 log MTD phram label\n");
+            bail("FDT: failed to setup Graviton log MTD phram label\n");
     }
 
     return 0;
@@ -3404,7 +3405,7 @@ int kboot_prepare_dt(void *fdt)
         bail("FDT: couldn't add reservation for the devtree\n");
 
     if (fdt_add_mem_rsv(dt, (u64)_base, ((u64)_end) - ((u64)_base)))
-        bail("FDT: couldn't add reservation for m1n1\n");
+        bail("FDT: couldn't add reservation for Graviton\n");
 
     /* setup console log buffer early to capture as much log as possible */
     dt_setup_mtd_phram();

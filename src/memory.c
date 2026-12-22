@@ -89,7 +89,7 @@ static inline void write_sctlr(u64 val)
 #define L2_IS_TABLE(pte) (IS_PTE(pte) && FIELD_GET(PTE_TYPE, pte) == PTE_TABLE)
 
 /*
- * m1n1 supports 4K and 16K paging. We prefer 16K paging whenever possible.
+ * Graviton supports 4K and 16K paging. We prefer 16K paging whenever possible.
  *
  * On A7, A8, A8X, 4K paging is used, resulting in the following virtual address space:
  *
@@ -150,7 +150,7 @@ enum SPRR_val_t {
 /*
  * aarch64 allows to configure attribute sets for up to eight different memory
  * types. we need normal memory and two types of device memory (nGnRnE and
- * nGnRE) in m1n1.
+ * nGnRE) in Graviton.
  * The indexes here are selected arbitrarily: A page table entry
  * contains a field to select one of these which will then be used
  * to select the corresponding memory access flags from MAIR.
@@ -416,7 +416,7 @@ int mmu_map(u64 from, u64 to, u64 size)
     // Map L3 until L2-aligned or reached end of mapping
     u64 boundary_l2 = ALIGN_UP(from, BIT(VADDR_L2_OFFSET_BITS));
     // CPU CTRR/CTXR doesn't like L2 mappings crossing hardware range boundaries!
-    // Map everything up through m1n1, boot data, and hardware CTRR/CTXR bounds as L3.
+    // Map everything up through Graviton, boot data, and hardware CTRR/CTXR bounds as L3.
     u64 l3_end = max(mmu_ctrr_l3_end, (u64)_end);
     u64 pa = (to & PTE_VALID) ? (to & PTE_TARGET_MASK) : from;
     u64 pa_boundary_l2 = ALIGN_UP(pa, BIT(VADDR_L2_OFFSET_BITS));
@@ -555,7 +555,7 @@ static size_t mmu_sort_unique_pages(u64 *pages, size_t count)
 }
 
 /*
- * (Un)map [pa, pa + size) at m1n1's four ordinary RAM aliases with one memory
+ * (Un)map [pa, pa + size) at Graviton's four ordinary RAM aliases with one memory
  * type. Live IOMMU tables also get a dedicated Normal-NC alias that is never WB.
  */
 static void mmu_map_ram_aliases(u64 pa, u64 size, u8 attribute_index, bool valid, bool dedicated)
@@ -635,7 +635,7 @@ static bool mmu_ram_page_has_type(u64 pa, u8 attribute_index)
 }
 
 /*
- * Switch RAM pages between Normal-WB and Normal-NC at all of m1n1's aliases,
+ * Switch RAM pages between Normal-WB and Normal-NC at all of Graviton's aliases,
  * skipping pages already in the requested state. Arm requires the old aliases
  * to be broken and invalidated before the new memory type is mapped.
  */
@@ -650,7 +650,7 @@ static void mmu_retype_ram_pages(u64 *pages, size_t count, u8 attribute_index, b
     if (!count)
         return;
 
-    // Retire cacheable state before changing any of m1n1's aliases.
+    // Retire cacheable state before changing any of Graviton's aliases.
     if (attribute_index == MAIR_IDX_NORMAL_NC) {
         for (size_t index = 0; index < count; index++)
             dc_civac_range((void *)pages[index], PAGE_SIZE);
@@ -808,7 +808,7 @@ static void mmu_add_default_mappings(void)
     mcc_unmap_carveouts();
 
     /*
-     * Remap m1n1 executable code as RX.
+     * Remap Graviton executable code as RX.
      */
     mmu_add_mapping((u64)_base, (u64)_base, (u64)_rodata_end - (u64)_base, MAIR_IDX_NORMAL,
                     PERM_RX_EL0);

@@ -35,8 +35,8 @@
 
 struct vector_args next_stage;
 
-const char version_tag[] = "##m1n1_ver##" BUILD_TAG;
-const char *const m1n1_version = version_tag + 12;
+const char version_tag[] = "##graviton_ver##" BUILD_TAG;
+const char *const graviton_version = version_tag + sizeof("##graviton_ver##") - 1;
 
 u32 board_id = ~0, chip_id = ~0;
 
@@ -141,9 +141,10 @@ void run_actions(void)
     uartproxy_run(NULL);
 }
 
-void m1n1_main(void)
+void graviton_main(void)
 {
-    printf("\n\nm1n1 %s\n", m1n1_version);
+    printf("\n\nGraviton %s\n", graviton_version);
+    printf("Copyright The Gravity Linux Contributors\n");
     printf("Copyright The Asahi Linux Contributors\n");
     printf("Licensed under the GNU General Public License Version 2\n\n");
 

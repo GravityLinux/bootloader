@@ -30,16 +30,33 @@ static const u8 kernel_magic[] = {'A', 'R', 'M', 0x64};          // at 0x38
 static const u8 cpio_magic[] = {'0', '7', '0', '7', '0'};        // '1' or '2' next
 static const u8 img4_magic[] = {0x16, 0x04, 'I', 'M', 'G', '4'}; // IA5String 'IMG4'
 static const u8 plist_magic[] = {'<', '?', 'x', 'm', 'l', ' '};  // __PRELINK_INFO XML plist
-static const u8 sig_magic[] = {'m', '1', 'n', '1', '_', 's', 'i', 'g'};
+static const u8 sig_magic[] = {'g', 'r', 'a', 'v', 'i', 't', 'o', 'n', '_', 's', 'i', 'g'};
 static const u8 initramfs_magic[] = {
-    'm', '1', 'n', '1', '_', 'i', 'n',
-    'i', 't', 'r', 'a', 'm', 'f', 's'}; // followed by size as little endian uint32_t
+    'g', 'r', 'a', 'v', 'i', 't', 'o', 'n', '_',
+    'i', 'n', 'i', 't', 'r', 'a', 'm', 'f', 's'}; // followed by size as little endian uint32_t
 static const u8 empty[] = {0, 0, 0, 0};
 
 // custom logo is RGBA with 256x256 retina logo followed by half resolution
-static const u8 custom_logo_magic[] = {'m', '1', 'n', '1', '_', 'l', 'o', 'g',
-                                       'o', '_', '2', '5', '6', '1', '2', '8'};
+static const u8 custom_logo_magic[] = {'g', 'r', 'a', 'v', 'i', 't', 'o', 'n', '_', 'l',
+                                       'o', 'g', 'o', '_', '2', '5', '6', '1', '2', '8'};
 #define CUSTOM_LOGO_SIZE (4 * ((256 * 256) + (128 * 128)))
+
+// Legacy m1n1 payload magics kept to support existing user installs and tools.
+static const u8 legacy_sig_magic[] = {'m', '1', 'n', '1', '_', 's', 'i', 'g'};
+static const u8 legacy_initramfs_magic[] = {'m', '1', 'n', '1', '_', 'i', 'n',
+                                            'i', 't', 'r', 'a', 'm', 'f', 's'};
+static const u8 legacy_custom_logo_magic[] = {'m', '1', 'n', '1', '_', 'l', 'o', 'g',
+                                              'o', '_', '2', '5', '6', '1', '2', '8'};
+
+static size_t match_magic(const void *p, const u8 *magic, size_t magic_len, const u8 *legacy,
+                          size_t legacy_len)
+{
+    if (!memcmp(p, magic, magic_len))
+        return magic_len;
+    if (!memcmp(p, legacy, legacy_len))
+        return legacy_len;
+    return 0;
+}
 
 static char expect_compatible[256];
 static struct kernel_header *kernel = NULL;
@@ -174,7 +191,7 @@ static void *load_kernel(void *p, size_t size)
 #ifdef CHAINLOADING
 static size_t chosen_cnt = 1;
 static char *chosen[MAX_CHOSEN_VARS] = {
-    "chosen.asahi,m1n1-stage1-version=" BUILD_TAG,
+    "chosen.gravity,graviton-stage1-version=" BUILD_TAG,
 };
 #else
 static size_t chosen_cnt = 0;
@@ -222,6 +239,7 @@ static bool check_var(u8 **p)
 static void *load_one_payload(void *start, size_t size)
 {
     u8 *p = start;
+    size_t magic_len;
 
     if (!start)
         return NULL;
@@ -240,22 +258,26 @@ static void *load_one_payload(void *start, size_t size)
     } else if (!memcmp(p + 0x38, kernel_magic, sizeof kernel_magic)) {
         printf("Found a kernel at %p\n", p);
         return load_kernel(p, size);
-    } else if (!memcmp(p, sig_magic, sizeof sig_magic)) {
+    } else if ((magic_len = match_magic(p, sig_magic, sizeof(sig_magic), legacy_sig_magic,
+                                        sizeof(legacy_sig_magic)))) {
         u32 size;
-        memcpy(&size, p + 8, 4);
+        memcpy(&size, p + magic_len, 4);
 
-        printf("Found a m1n1 signature at %p, skipping 0x%x bytes\n", p, size);
+        printf("Found a Graviton signature at %p, skipping 0x%x bytes\n", p, size);
         return p + size;
-    } else if (!memcmp(p, initramfs_magic, sizeof(initramfs_magic))) {
+    } else if ((magic_len = match_magic(p, initramfs_magic, sizeof(initramfs_magic),
+                                        legacy_initramfs_magic, sizeof(legacy_initramfs_magic)))) {
         u32 size;
-        memcpy(&size, p + sizeof(initramfs_magic), 4);
-        printf("Found a m1n1 initramfs payload at %p, 0x%x bytes\n", p, size);
-        p += sizeof(initramfs_magic) + 4;
+        memcpy(&size, p + magic_len, 4);
+        printf("Found a Graviton initramfs payload at %p, 0x%x bytes\n", p, size);
+        p += magic_len + 4;
         return load_cpio(p, size);
-    } else if (!memcmp(p, custom_logo_magic, sizeof(custom_logo_magic))) {
-        printf("Found a m1n1 custom logo payload at %p, skipping 0x%lx bytes\n", p,
-               sizeof(custom_logo_magic) + CUSTOM_LOGO_SIZE);
-        return p + sizeof(custom_logo_magic) + CUSTOM_LOGO_SIZE;
+    } else if ((magic_len =
+                    match_magic(p, custom_logo_magic, sizeof(custom_logo_magic),
+                                legacy_custom_logo_magic, sizeof(legacy_custom_logo_magic)))) {
+        printf("Found a Graviton custom logo payload at %p, skipping 0x%lx bytes\n", p,
+               magic_len + CUSTOM_LOGO_SIZE);
+        return p + magic_len + CUSTOM_LOGO_SIZE;
     } else if (!memcmp(p, empty, sizeof empty) || !memcmp(p, plist_magic, sizeof plist_magic) ||
                !memcmp(p + 0x05, img4_magic,
                        sizeof img4_magic)) { // SEPFW / __PRELINK_INFO after Graviton
@@ -283,9 +305,11 @@ bool payload_logo(void **custom_128, void **custom_256)
     *custom_128 = NULL;
     *custom_256 = NULL;
 
-    if (!memcmp(p, custom_logo_magic, sizeof(custom_logo_magic))) {
-        void *data = p + sizeof(custom_logo_magic);
-        printf("Found a m1n1 custom logo payload at %p\n", p);
+    size_t magic_len = match_magic(p, custom_logo_magic, sizeof(custom_logo_magic),
+                                   legacy_custom_logo_magic, sizeof(legacy_custom_logo_magic));
+    if (magic_len) {
+        void *data = p + magic_len;
+        printf("Found a Graviton custom logo payload at %p\n", p);
         *custom_256 = data;
         *custom_128 = data + 4 * 256 * 256;
 

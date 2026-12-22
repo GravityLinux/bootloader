@@ -37,7 +37,7 @@ size_t sep_get_random(void *buffer, size_t len)
     int ret;
     size_t done = 0;
 
-    /* On newer SoCs iBoot pre-boots SEPOS before m1n1; BootROM GETRAND (EP 0xff) is invalid. */
+    /* On newer SoCs iBoot pre-boots SEPOS before Graviton; BootROM GETRAND (EP 0xff) is invalid. */
     int sep_node = adt_path_offset(adt, "/arm-io/sep");
     u32 booted = 0;
     if (sep_node >= 0 && ADT_GETPROP(adt, sep_node, "sepfw-booted", &booted) >= 0 && booted)
