@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Wrap the ordinary raw m1n1 image for a Mach-O handoff without SPTM.
+"""Wrap the ordinary raw Graviton image for a Mach-O handoff without SPTM.
 
 The raw entry receives BootArgs in x0 and derives its runtime base itself.
 The preferred virtual addresses below describe the container, not a physical
@@ -42,7 +42,7 @@ def segment(name, vm_offset, vmsize, file_offset, filesize, protection, sections
 
 def build(raw, exec_size=DEFAULT_EXEC_SIZE):
     if len(raw) < RAW_ENTRY + 4:
-        raise ValueError('Raw image does not contain the m1n1 entry point')
+        raise ValueError('Raw image does not contain the Graviton entry point')
     raw_size = (len(raw) + PAGE_SIZE - 1) & -PAGE_SIZE
     text_size = (max(raw_size, exec_size) + PAGE_SIZE - 1) & -PAGE_SIZE
     if text_size > 0xffffffff - 5 * PAGE_SIZE:

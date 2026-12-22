@@ -36,10 +36,11 @@ $ sudo port select llvm llvm-mp-<version>
 $ make
 ```
 
-The outputs will be in `build/m1n1-96.macho` (for <=8 GiB M4+ 1TR boot),
-`build/m1n1-128.macho` (for >8 GiB M4+ 1TR boot), `build/m1n1.macho` (default
-`EXEC_POOL_SIZE`, currently 128M), their `.gz` compressed copies, and
-`build/m1n1.bin` (raw image for M1–M3, Stage 2, and chainloading).
+The outputs will be in `build/graviton-96.macho` (for <=8 GiB M4+ 1TR boot),
+`build/graviton-128.macho` (for >8 GiB M4+ 1TR boot), `build/graviton.macho`
+(default `EXEC_POOL_SIZE`, currently 128M), their `.gz` compressed copies, and
+`build/graviton.bin` (raw image for M1–M3, Stage 2, and chainloading; also
+copied to `build/m1n1.bin` for compatibility).
 
 ### Building using the container setup
 
@@ -49,9 +50,9 @@ use of the compose setup, which contains all build dependencies.
 ```shell
 $ git clone --recursive https://github.com/GravityLinux/bootloader.git
 $ cd bootloader
-$ podman-compose run m1n1 make
+$ podman-compose run graviton make
 $ # or
-$ docker-compose run m1n1 make
+$ docker-compose run graviton make
 ```
 
 ## Usage Guides
@@ -62,10 +63,10 @@ Hypervisor usage: https://gravitylinux.org/docs/developers/hypervisor/
 
 ### Payloads
 
-m1n1 supports running payloads by simple concatenation:
+Graviton supports running payloads by simple concatenation:
 
 ```shell
-$ cat build/m1n1.bin Image.gz build/dtb/apple-j274.dtb initramfs.cpio.gz > m1n1-payload.bin
+$ cat build/graviton.bin Image.gz build/dtb/apple-j274.dtb initramfs.cpio.gz > graviton-payload.bin
 ```
 
 Supported payload file formats:
