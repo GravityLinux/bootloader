@@ -56,37 +56,37 @@ fi
 
 base="$(dirname "$0")"
 
-echo "Creating m1n1+kernel image"
-cp "$base"/../../build/m1n1.bin "$TMPDIR/m1n1-linux.bin"
+echo "Creating Graviton+kernel image"
+cp "$base"/../../build/graviton.bin "$TMPDIR/graviton-linux.bin"
 if [ -n "$args" ]; then
-    echo "chosen.bootargs=$args" >>"$TMPDIR/m1n1-linux.bin"
+    echo "chosen.bootargs=$args" >>"$TMPDIR/graviton-linux.bin"
 fi
 if [ -n "${esp}" ]; then
-    echo "chosen.asahi,efi-system-partition=${esp}" >>"$TMPDIR/m1n1-linux.bin"
+    echo "chosen.asahi,efi-system-partition=${esp}" >>"$TMPDIR/graviton-linux.bin"
 fi
 
-cat "$kernel_base"/arch/arm64/boot/dts/apple/*.dtb >>"$TMPDIR/m1n1-linux.bin"
+cat "$kernel_base"/arch/arm64/boot/dts/apple/*.dtb >>"$TMPDIR/graviton-linux.bin"
 if [[ "$kernel" == *.gz ]]; then
-    cat "$kernel" >>"$TMPDIR/m1n1-linux.bin"
+    cat "$kernel" >>"$TMPDIR/graviton-linux.bin"
 else
-    gzip -c <"$kernel" >>"$TMPDIR/m1n1-linux.bin"
+    gzip -c <"$kernel" >>"$TMPDIR/graviton-linux.bin"
 fi
 
 if [ -n "$initramfs" ]; then
     initramfs_size=$(stat --printf='%s' "$initramfs")
-    python3 - << EOF >>"$TMPDIR/m1n1-linux.bin"
+    python3 - << EOF >>"$TMPDIR/graviton-linux.bin"
 import os, sys
 
-magic = b'm1n1_initramfs'
+magic = b'graviton_initramfs'
 size = int(${initramfs_size}).to_bytes(4, byteorder='little')
 os.write(sys.stdout.fileno(), magic + size)
 EOF
-    cat "$initramfs" >>"$TMPDIR/m1n1-linux.bin"
+    cat "$initramfs" >>"$TMPDIR/graviton-linux.bin"
 fi
 
-echo "Chainloading to updated m1n1..."
-python3 "$base"/chainload.py -r "$base"/../../build/m1n1.bin
+echo "Chainloading to updated Graviton..."
+python3 "$base"/chainload.py -r "$base"/../../build/graviton.bin
 echo "Starting guest..."
 exec python3 "$base"/run_guest.py \
     -c "load_system_map('$kernel_base/System.map')" "$@" \
-    -r "$TMPDIR/m1n1-linux.bin"
+    -r "$TMPDIR/graviton-linux.bin"

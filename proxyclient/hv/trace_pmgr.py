@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-from m1n1 import asm
-from m1n1.trace import Tracer
-from m1n1.utils import *
-from m1n1.proxy import *
-from m1n1.sysreg import *
-from m1n1.proxyutils import RegMonitor
-from m1n1.trace.dart import DARTTracer
-from m1n1.trace.asc import ASCTracer, EP, msg, msg_log, DIR
-from m1n1.fw.pmp import *
+from graviton import asm
+from graviton.trace import Tracer
+from graviton.utils import *
+from graviton.proxy import *
+from graviton.sysreg import *
+from graviton.proxyutils import RegMonitor
+from graviton.trace.dart import DARTTracer
+from graviton.trace.asc import ASCTracer, EP, msg, msg_log, DIR
+from graviton.fw.pmp import *
 
 #trace_device("/arm-io/pmgr", False)
 #trace_device("/arm-io/jpeg0")

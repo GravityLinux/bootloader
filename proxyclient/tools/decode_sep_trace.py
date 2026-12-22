@@ -12,7 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from m1n1.trace.sep import parse_gigalocker
+from graviton.trace.sep import parse_gigalocker
 
 
 def hexdump_lines(data, base_offset=0, max_bytes=256):

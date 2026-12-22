@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-from m1n1.trace import Tracer
-from m1n1.trace.dart import DARTTracer
-from m1n1.trace.asc import ASCTracer, EP, EPState, msg, msg_log, DIR, EPContainer
-from m1n1.utils import *
-from m1n1.constructutils import *
-from m1n1.fw.afk.rbep import *
-from m1n1.fw.afk.epic import *
-from m1n1.fw.aop import *
-from m1n1.fw.aop.base import AOPBase
-from m1n1.fw.aop.ipc import *
+from graviton.trace import Tracer
+from graviton.trace.dart import DARTTracer
+from graviton.trace.asc import ASCTracer, EP, EPState, msg, msg_log, DIR, EPContainer
+from graviton.utils import *
+from graviton.constructutils import *
+from graviton.fw.afk.rbep import *
+from graviton.fw.afk.epic import *
+from graviton.fw.aop import *
+from graviton.fw.aop.base import AOPBase
+from graviton.fw.aop.ipc import *
 
 import sys
 

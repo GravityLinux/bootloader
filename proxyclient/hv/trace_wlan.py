@@ -1,14 +1,14 @@
 import struct
 from construct import *
 
-from m1n1.utils import irange
-from m1n1.hw.dart import DART
-from m1n1.utils import chexdump
-from m1n1.proxyutils import RegMonitor
-from m1n1.constructutils import *
-from m1n1.hv.types import MMIOTraceFlags
+from graviton.utils import irange
+from graviton.hw.dart import DART
+from graviton.utils import chexdump
+from graviton.proxyutils import RegMonitor
+from graviton.constructutils import *
+from graviton.hv.types import MMIOTraceFlags
 
-from m1n1.trace.pcie import *
+from graviton.trace.pcie import *
 
 PCIeDevTracer = PCIeDevTracer._reloadcls()
 

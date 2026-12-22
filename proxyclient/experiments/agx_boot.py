@@ -4,15 +4,15 @@
 import sys, pathlib
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 
-from m1n1.setup import *
-from m1n1.constructutils import Ver
-from m1n1.utils import *
+from graviton.setup import *
+from graviton.constructutils import Ver
+from graviton.utils import *
 
 Ver.set_version(u)
 
-from m1n1.shell import run_shell
+from graviton.shell import run_shell
 
-from m1n1.fw.agx import Agx
+from graviton.fw.agx import Agx
 
 p.pmgr_adt_power_enable("/arm-io/gfx-asc")
 p.pmgr_adt_power_enable("/arm-io/sgx")

@@ -6,12 +6,12 @@ sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 import struct
 from construct import *
 
-from m1n1.setup import *
-from m1n1.shell import run_shell
-from m1n1 import asm
-from m1n1.hw.dart import DART
-from m1n1.fw.dcp.iboot import DCPIBootClient, SurfaceFormat, EOTF, Transform, AddrFormat, Colorspace
-from m1n1.proxyutils import RegMonitor
+from graviton.setup import *
+from graviton.shell import run_shell
+from graviton import asm
+from graviton.hw.dart import DART
+from graviton.fw.dcp.iboot import DCPIBootClient, SurfaceFormat, EOTF, Transform, AddrFormat, Colorspace
+from graviton.proxyutils import RegMonitor
 
 print(f"Framebuffer at {u.ba.video.base:#x}")
 

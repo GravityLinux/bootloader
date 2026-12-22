@@ -4,11 +4,11 @@ import struct
 
 from enum import IntEnum
 
-from m1n1.proxyutils import RegMonitor
-from m1n1.utils import *
-from m1n1.trace.dart import DARTTracer
-from m1n1.trace.asc import ASCTracer, EP, EPState, msg, msg_log, DIR
-from m1n1.fw.smc import *
+from graviton.proxyutils import RegMonitor
+from graviton.utils import *
+from graviton.trace.dart import DARTTracer
+from graviton.trace.asc import ASCTracer, EP, EPState, msg, msg_log, DIR
+from graviton.fw.smc import *
 
 ASCTracer = ASCTracer._reloadcls()
 

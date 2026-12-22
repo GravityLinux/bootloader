@@ -6,13 +6,13 @@ sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 
 import atexit, sys
 
-from m1n1.agx import AGX
-from m1n1.agx.render import *
-from m1n1.fw.agx.microsequence import *
+from graviton.agx import AGX
+from graviton.agx.render import *
+from graviton.fw.agx.microsequence import *
 from construct import *
 
-from m1n1.setup import *
-from m1n1 import asm
+from graviton.setup import *
+from graviton import asm
 
 p.pmgr_adt_power_enable("/arm-io/gfx-asc")
 p.pmgr_adt_power_enable("/arm-io/sgx")

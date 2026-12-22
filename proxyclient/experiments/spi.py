@@ -1,11 +1,11 @@
 import sys, pathlib
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 
-from m1n1.setup import *
-from m1n1 import asm
-from m1n1.shell import run_shell
-from m1n1.gpiola import GPIOLogicAnalyzer
-from m1n1.hw.spi import *
+from graviton.setup import *
+from graviton import asm
+from graviton.shell import run_shell
+from graviton.gpiola import GPIOLogicAnalyzer
+from graviton.hw.spi import *
 
 p.smp_start_secondaries()
 

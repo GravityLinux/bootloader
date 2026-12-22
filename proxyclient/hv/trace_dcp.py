@@ -6,13 +6,13 @@ from io import BytesIO
 
 from enum import IntEnum
 
-from m1n1.constructutils import Ver
-from m1n1.proxyutils import RegMonitor
-from m1n1.utils import *
-from m1n1.trace.dart import DARTTracer
-from m1n1.trace.asc import ASCTracer, EP, EPState, msg, msg_log, DIR
-from m1n1.fw.afk.rbep import *
-from m1n1.fw.afk.epic import *
+from graviton.constructutils import Ver
+from graviton.proxyutils import RegMonitor
+from graviton.utils import *
+from graviton.trace.dart import DARTTracer
+from graviton.trace.asc import ASCTracer, EP, EPState, msg, msg_log, DIR
+from graviton.fw.afk.rbep import *
+from graviton.fw.afk.epic import *
 
 Ver.set_version(hv.u)
 
@@ -776,7 +776,7 @@ KNOWN_MSGS = {
 22: getNamedProperty
 """
 
-from m1n1.fw.dcp.dcpep import DCPMessage, DCPEp_SetShmem, CallContext, DCPEp_Msg
+from graviton.fw.dcp.dcpep import DCPMessage, DCPEp_SetShmem, CallContext, DCPEp_Msg
 
 class DCPCallState:
     pass
@@ -1407,7 +1407,7 @@ class DCPTracer(ASCTracer):
         0x20: SystemService,
         0x21: TestService,
         0x22: DCPExpertService,
-        # Disp0 / DCP iboot as used by m1n1 is incompatible with the generic
+        # Disp0 / DCP iboot as used by Graviton is incompatible with the generic
         # EPICEp tracer, disable it for now
         #0x23: Disp0Service,
         0x24: DPAVController,

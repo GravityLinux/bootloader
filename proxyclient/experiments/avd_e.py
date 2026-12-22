@@ -5,9 +5,9 @@ sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.append("/home/eileen/asahi/avd")  # git clone https://github.com/eiln/avd.git
 # Decode via firmware-emulated AVD instruction stream
 
-from m1n1.setup import *
-from m1n1.utils import *
-from m1n1.fw.avd import *
+from graviton.setup import *
+from graviton.utils import *
+from graviton.fw.avd import *
 
 from avd_emu import AVDEmulator
 from tools.common import ffprobe

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-from m1n1.trace.gpio import GPIOTracer
+from graviton.trace.gpio import GPIOTracer
 
 #trace_device("/arm-io/gpio", True)
 

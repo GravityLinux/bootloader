@@ -6,16 +6,16 @@ sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 
 import atexit, sys
 
-from m1n1.setup import *
-from m1n1.constructutils import Ver
-from m1n1.utils import *
+from graviton.setup import *
+from graviton.constructutils import Ver
+from graviton.utils import *
 
 Ver.set_version(u)
 
-from m1n1.agx import AGX
-from m1n1.agx.render import *
+from graviton.agx import AGX
+from graviton.agx.render import *
 
-from m1n1 import asm
+from graviton import asm
 
 p.pmgr_adt_power_enable("/arm-io/gfx-asc")
 p.pmgr_adt_power_enable("/arm-io/sgx")

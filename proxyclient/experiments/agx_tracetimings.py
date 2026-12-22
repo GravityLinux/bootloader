@@ -6,16 +6,16 @@ sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 
 import atexit, sys
 
-from m1n1.setup import *
-from m1n1.constructutils import Ver
-from m1n1.utils import *
+from graviton.setup import *
+from graviton.constructutils import Ver
+from graviton.utils import *
 
 Ver.set_version(u)
 
-from m1n1.agx import AGX
-from m1n1.agx.render import *
+from graviton.agx import AGX
+from graviton.agx.render import *
 
-from m1n1.gpiola import GPIOLogicAnalyzer
+from graviton.gpiola import GPIOLogicAnalyzer
 
 analyzer_cpu = 1
 

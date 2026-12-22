@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-from m1n1.trace.isp import ISPTracer
+from graviton.trace.isp import ISPTracer
 
 # bootargs += camLogging=0xfffffffffffff
 # all opcodes: https://pastebin.com/F8h7eDRB

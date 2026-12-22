@@ -5,9 +5,9 @@ sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.append("/home/eileen/asahi/avd")  # git clone https://github.com/eiln/avd.git
 # Decode via AVD Cortex-M3 firmware
 
-from m1n1.setup import *
-from m1n1.utils import *
-from m1n1.fw.avd import *
+from graviton.setup import *
+from graviton.utils import *
+from graviton.fw.avd import *
 import cv2
 
 from avd_emu import AVDEmulator
