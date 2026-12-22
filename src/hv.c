@@ -343,7 +343,10 @@ void hv_exit_cpu(int cpu)
 
 void hv_rendezvous(void)
 {
-    int timeout = 1000000;
+    u64 start = mrs(CNTPCT_EL0);
+    u64 timeout = mrs(CNTFRQ_EL0);
+    u64 last_ipi = start;
+    u64 retry_interval = timeout / 100; // 10 ms
 
     if (!__atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE))
         return;
@@ -355,13 +358,24 @@ void hv_rendezvous(void)
         }
     }
 
-    while (timeout--) {
-        if (!__atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE))
+    while (1) {
+        u64 missing = __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE);
+        if (!missing)
             return;
-    }
 
-    hv_panic("HV: Failed to rendezvous, missing CPUs: 0x%lx (current: %d)\n",
-             __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE), smp_id());
+        u64 now = mrs(CNTPCT_EL0);
+        if ((now - start) > timeout) {
+            hv_panic("HV: Failed to rendezvous, missing CPUs: 0x%lx (current: %d)\n", missing,
+                     smp_id());
+        }
+        if ((now - last_ipi) > retry_interval) {
+            last_ipi = now;
+            for (int i = 0; i < MAX_CPUS; i++) {
+                if ((missing & BIT(i)) && i != smp_id() && hv_started_cpus[i])
+                    smp_send_ipi(i);
+            }
+        }
+    }
 }
 
 bool hv_switch_cpu(int cpu)
