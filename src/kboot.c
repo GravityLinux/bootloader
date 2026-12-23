@@ -3042,6 +3042,12 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
                 if (status && !strcmp(status, "disabled"))
                     continue;
 
+                if (fdt_getprop(dt, node, "apple,fixed-dp", NULL)) {
+                    printf("FDT: Keeping fixed-DP secondary device %s/%s (%d)\n", path, name,
+                           phandle);
+                    continue;
+                }
+
                 printf("FDT: Disabling secondary device %s/%s (%d)\n", path, name, phandle);
 
                 if (fdt_setprop_string(dt, node, "status", "disabled") < 0)
