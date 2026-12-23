@@ -9,7 +9,6 @@
 #include "dapf.h"
 #include "devicetree.h"
 #include "display.h"
-#include "exception.h"
 #include "firmware.h"
 #include "gapf.h"
 #include "iodev.h"
@@ -379,6 +378,9 @@ static int dt_set_uboot_config(void)
     return 0;
 }
 
+static int dt_get_or_add_reserved_mem(const char *node_name, const char *compat, bool nomap,
+                                      u64 paddr, size_t size);
+
 static int dt_set_memory(void)
 {
     int anode = adt_path_offset(adt, "/chosen");
@@ -406,11 +408,12 @@ static int dt_set_memory(void)
     u64 dram_min = cur_boot_args.phys_base;
     u64 dram_max = cur_boot_args.phys_base + cur_boot_args.mem_size;
 
+    u64 ctrr_start = 0, ctrr_end = 0;
     // iBoot makes this CTRR range writable only from the boot CPU. Keep Linux from assigning its
     // pages to secondary CPUs.
     if (cpu_features->m4_locked_sysregs) {
-        u64 ctrr_start = ALIGN_DOWN(mrs(SYS_IMP_APL_CTRR_LOWER_EL1), get_page_size());
-        u64 ctrr_end = ALIGN_UP(mrs(SYS_IMP_APL_CTRR_UPPER_EL1) + SZ_4K, get_page_size());
+        ctrr_start = ALIGN_DOWN(mrs(SYS_IMP_APL_CTRR_LOWER_EL1), get_page_size());
+        ctrr_end = ALIGN_UP(mrs(SYS_IMP_APL_CTRR_UPPER_EL1) + SZ_4K, get_page_size());
 
         if (ctrr_end <= ctrr_start)
             bail("FDT: Invalid CTRR range 0x%lx..0x%lx\n", ctrr_start, ctrr_end);
@@ -435,6 +438,7 @@ static int dt_set_memory(void)
     /* iBoot's trust cache may remain write-protected on secondary CPUs. */
     int memory_map = adt_path_offset(adt, "/chosen/memory-map");
     u64 trustcache[2];
+    u64 tc_start = 0, tc_end = 0;
     if (memory_map >= 0 &&
         ADT_GETPROP_ARRAY(adt, memory_map, "TrustCache", trustcache) == sizeof(trustcache) &&
         trustcache[1]) {
@@ -443,18 +447,91 @@ static int dt_set_memory(void)
             raw_end > UINT64_MAX - (get_page_size() - 1))
             bail("FDT: Invalid iBoot trust cache range\n");
 
-        u64 start = ALIGN_DOWN(trustcache[0], get_page_size());
-        u64 end = ALIGN_UP(raw_end, get_page_size());
+        tc_start = ALIGN_DOWN(trustcache[0], get_page_size());
+        tc_end = ALIGN_UP(raw_end, get_page_size());
 
-        if (end <= dram_min || start >= dram_max) {
+        if (tc_end <= dram_min || tc_start >= dram_max) {
             printf("FDT: iBoot trust cache 0x%lx..0x%lx outside usable memory, not reserving\n",
-                   start, end);
+                   tc_start, tc_end);
         } else {
-            if (start < dram_min || end > dram_max)
-                bail("FDT: iBoot trust cache 0x%lx..0x%lx straddles usable memory\n", start, end);
-            printf("FDT: Reserving iBoot trust cache 0x%lx..0x%lx\n", start, end);
-            if (fdt_add_mem_rsv(dt, start, end - start))
+            if (tc_start < dram_min || tc_end > dram_max)
+                bail("FDT: iBoot trust cache 0x%lx..0x%lx straddles usable memory\n", tc_start,
+                     tc_end);
+            printf("FDT: Reserving iBoot trust cache 0x%lx..0x%lx\n", tc_start, tc_end);
+            if (fdt_add_mem_rsv(dt, tc_start, tc_end - tc_start))
                 bail("FDT: Could not reserve iBoot trust cache\n");
+        }
+    }
+
+    /* Publish spare CTXR-D memory as restricted-exec-pool and reserve the rest. */
+    if (cpu_features->macho_unlocked && in_el2()) {
+        u64 ctxr_ctl = mrs(SYS_IMP_APL_CTXR_D_CTL_EL2);
+        if ((ctxr_ctl & CTXR_CTL_LOCK) &&
+            (ctxr_ctl & CTXR_CTL_EL2_MASK) == CTXR_CTL_EL2_INSIDE) {
+            u64 page_size = get_page_size();
+            u64 ctxr_start = ALIGN_DOWN(mrs(SYS_IMP_APL_CTXR_D_LOWER_EL2), page_size);
+            u64 ctxr_end = ALIGN_UP(mrs(SYS_IMP_APL_CTXR_D_UPPER_EL2) + SZ_4K, page_size);
+
+            if (ctxr_end <= ctxr_start)
+                bail("FDT: Invalid CTXR-D range 0x%lx..0x%lx\n", ctxr_start, ctxr_end);
+
+            u64 default_pool_size = (dram_size > (8ULL << 30)) ? (128ULL << 20) : (96ULL << 20);
+            u64 pool_start = max(ctxr_start, dram_min);
+            u64 pool_limit = min(ctxr_end, dram_max);
+
+            /* Exclude m1n1, FDT, CTRR, and TrustCache ranges from the pool */
+            const u64 excl[][2] = {
+                {ALIGN_DOWN((u64)_base, page_size), ALIGN_UP((u64)_end, page_size)},
+                {ALIGN_DOWN((u64)dt, page_size), ALIGN_UP((u64)dt + dt_bufsize, page_size)},
+                {ctrr_start, ctrr_end},
+                {tc_start, tc_end},
+            };
+            for (size_t i = 0; i < ARRAY_SIZE(excl); i++) {
+                if (excl[i][1] <= excl[i][0])
+                    continue;
+                if (excl[i][1] > pool_start && excl[i][0] < pool_limit)
+                    pool_start = max(pool_start, excl[i][1]);
+            }
+
+            u64 pool_size = 0;
+            u64 pool_end = pool_start;
+            if (pool_limit > pool_start) {
+                pool_size = ALIGN_DOWN(min(pool_limit - pool_start, default_pool_size), page_size);
+                pool_end = pool_start + pool_size;
+            }
+
+            if (pool_size) {
+                char node_name[64];
+                snprintf(node_name, sizeof(node_name), "restricted-exec-pool@%lx", pool_start);
+                if (dt_get_or_add_reserved_mem(node_name, "restricted-exec-pool", false, pool_start,
+                                               pool_size) < 0)
+                    bail("FDT: Could not add restricted-exec-pool node\n");
+                printf("FDT: Published restricted-exec-pool 0x%lx..0x%lx (%lu MiB) from CTXR-D "
+                       "0x%lx..0x%lx\n",
+                       pool_start, pool_end, pool_size >> 20, ctxr_start, ctxr_end);
+            } else if (pool_limit > max(ctxr_start, dram_min)) {
+                printf("FDT: CTXR-D range 0x%lx..0x%lx has no spare space for "
+                       "restricted-exec-pool\n",
+                       ctxr_start, ctxr_end);
+            }
+
+            /* Reserve any CTXR-D bytes in usable RAM not covered by the pool */
+            u64 rsv_lo_start = max(ctxr_start, dram_min);
+            u64 rsv_lo_end = min(pool_size ? pool_start : ctxr_end, dram_max);
+            if (rsv_lo_end > rsv_lo_start) {
+                printf("FDT: Reserving CTXR-D prefix 0x%lx..0x%lx\n", rsv_lo_start, rsv_lo_end);
+                if (fdt_add_mem_rsv(dt, rsv_lo_start, rsv_lo_end - rsv_lo_start))
+                    bail("FDT: Could not reserve CTXR-D prefix\n");
+            }
+            if (pool_size) {
+                u64 rsv_hi_start = max(pool_end, dram_min);
+                u64 rsv_hi_end = min(ctxr_end, dram_max);
+                if (rsv_hi_end > rsv_hi_start) {
+                    printf("FDT: Reserving CTXR-D tail 0x%lx..0x%lx\n", rsv_hi_start, rsv_hi_end);
+                    if (fdt_add_mem_rsv(dt, rsv_hi_start, rsv_hi_end - rsv_hi_start))
+                        bail("FDT: Could not reserve CTXR-D tail\n");
+                }
+            }
         }
     }
 
