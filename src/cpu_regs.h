@@ -822,3 +822,15 @@
 /* 48kb read only region given to us by iBoot */
 #define SYS_IMP_APL_CTRR_LOWER_EL1 sys_reg(3, 0, 11, 0, 0)
 #define SYS_IMP_APL_CTRR_UPPER_EL1 sys_reg(3, 0, 11, 0, 1)
+
+/* Legacy and ACC CTRR/CTXR bounds and control registers (M4+/A18 Pro+) */
+#define SYS_IMP_APL_CTRR_A_UPR_EL2   sys_reg(3, 4, 15, 11, 1)
+#define SYS_IMP_APL_CTXR_D_LOWER_EL2 sys_reg(3, 0, 11, 8, 0)
+#define SYS_IMP_APL_CTXR_D_UPPER_EL2 sys_reg(3, 0, 11, 8, 1)
+#define SYS_IMP_APL_CTXR_D_LOCK_EL2  sys_reg(3, 0, 11, 8, 2)
+#define SYS_IMP_APL_CTXR_D_CTL_EL2   sys_reg(3, 0, 11, 8, 7)
+
+#define CTXR_CTL_LOCK       BIT(63)
+#define CTXR_CTL_ENABLE     BIT(62)
+#define CTXR_CTL_EL2_MASK   0x3ULL
+#define CTXR_CTL_EL2_INSIDE 0x1ULL

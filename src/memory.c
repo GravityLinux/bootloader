@@ -4,6 +4,7 @@
 #include "adt.h"
 #include "assert.h"
 #include "cpu_regs.h"
+#include "exception.h"
 #include "fb.h"
 #include "gxf.h"
 #include "malloc.h"
@@ -48,6 +49,7 @@ CACHE_RANGE_OP(dc_civac_range, "dc civac")
 extern u8 _stack_top[];
 
 uint64_t ram_base = 0;
+static uint64_t mmu_ctrr_l3_end = 0;
 
 static inline u64 read_sctlr(void)
 {
@@ -412,49 +414,56 @@ int mmu_map(u64 from, u64 to, u64 size)
         return -1;
 
     // Map L3 until L2-aligned or reached end of mapping
-    u64 boundary_l2 = ALIGN_UP(from, MASK(VADDR_L2_OFFSET_BITS));
-    // CPU CTRR doesn't like L2 mappings crossing CTRR boundaries!
-    // Map everything below the m1n1 base as L3
-    if (boundary_l2 >= ram_base && boundary_l2 < (u64)_base)
-        boundary_l2 = ALIGN_UP((u64)_base, MASK(VADDR_L2_OFFSET_BITS));
+    u64 boundary_l2 = ALIGN_UP(from, BIT(VADDR_L2_OFFSET_BITS));
+    // CPU CTRR/CTXR doesn't like L2 mappings crossing hardware range boundaries!
+    // Map everything up through m1n1, boot data, and hardware CTRR/CTXR bounds as L3.
+    u64 l3_end = max(mmu_ctrr_l3_end, (u64)_end);
+    u64 pa = (to & PTE_VALID) ? (to & PTE_TARGET_MASK) : from;
+    u64 pa_boundary_l2 = ALIGN_UP(pa, BIT(VADDR_L2_OFFSET_BITS));
+    if (pa_boundary_l2 >= ram_base && pa_boundary_l2 < l3_end)
+        boundary_l2 += ALIGN_UP(l3_end, BIT(VADDR_L2_OFFSET_BITS)) - pa_boundary_l2;
 
     chunk = min(size, boundary_l2 - from);
     if (chunk) {
         mmu_pt_map_l3(from, to, chunk);
         from += chunk;
-        to += chunk;
+        if (to & PTE_VALID)
+            to += chunk;
         size -= chunk;
     }
 
     // 16K does not support L1 blocks without FEAT_LPA2
     if (!mmu_active() && !is_16k()) {
         // Map L2 until L1-aligned or reached end of mapping
-        u64 boundary_l1 = ALIGN_UP(from, MASK(VADDR_L1_OFFSET_BITS));
-        chunk = min(ALIGN_DOWN(size, MASK(VADDR_L1_OFFSET_BITS)), boundary_l1 - from);
+        u64 boundary_l1 = ALIGN_UP(from, BIT(VADDR_L1_OFFSET_BITS));
+        chunk = min(ALIGN_DOWN(size, BIT(VADDR_L1_OFFSET_BITS)), boundary_l1 - from);
         if (chunk) {
             mmu_pt_map_l2(from, to, chunk);
             from += chunk;
-            to += chunk;
+            if (to & PTE_VALID)
+                to += chunk;
             size -= chunk;
         }
 
         // L1 mappings
-        chunk = ALIGN_DOWN(size, MASK(VADDR_L1_OFFSET_BITS));
+        chunk = ALIGN_DOWN(size, BIT(VADDR_L1_OFFSET_BITS));
         if (chunk && (to & VADDR_L1_ALIGN_MASK) == 0) {
             mmu_pt_map_l1(from, to, chunk);
             from += chunk;
-            to += chunk;
+            if (to & PTE_VALID)
+                to += chunk;
             size -= chunk;
         }
     }
 
     // L2 mappings
     if (!mmu_active()) {
-        chunk = ALIGN_DOWN(size, MASK(VADDR_L2_OFFSET_BITS));
+        chunk = ALIGN_DOWN(size, BIT(VADDR_L2_OFFSET_BITS));
         if (chunk && (to & VADDR_L2_ALIGN_MASK) == 0) {
             mmu_pt_map_l2(from, to, chunk);
             from += chunk;
-            to += chunk;
+            if (to & PTE_VALID)
+                to += chunk;
             size -= chunk;
         }
     }
@@ -741,11 +750,47 @@ void mmu_map_framebuffer(u64 addr, size_t size)
     mmu_publish_mappings();
 }
 
+/* Returns 0 if the sysreg is unimplemented or locked (traps on mrs). */
+#define mrs_or_zero(reg)                                                                           \
+    ({                                                                                             \
+        exc_count = 0;                                                                             \
+        exc_guard = GUARD_SKIP | GUARD_SILENT;                                                     \
+        u64 _val = _mrs(sr_tkn(reg));                                                              \
+        sysop("isb");                                                                              \
+        exc_guard = GUARD_OFF;                                                                     \
+        exc_count ? 0 : _val;                                                                      \
+    })
+
+static u64 mmu_probe_ctrr_l3_end(void)
+{
+    u64 end = max((u64)_end, cur_boot_args.top_of_kernel_data);
+    u64 ram_end = ram_base + mem_size_actual;
+
+    if (!in_el2())
+        return end;
+
+    const u64 uprs[] = {
+        mrs_or_zero(SYS_IMP_APL_CTRR_A_UPR_EL2),
+        mrs_or_zero(SYS_IMP_APL_CTRR_UPPER_EL1),
+        mrs_or_zero(S3_0_C11_C1_1),
+        mrs_or_zero(S3_0_C11_C6_7),
+        mrs_or_zero(SYS_IMP_APL_CTXR_D_UPPER_EL2),
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(uprs); i++) {
+        if (uprs[i] >= ram_base && uprs[i] < ram_end)
+            end = max(end, ALIGN_UP(uprs[i] + 1, PAGE_SIZE));
+    }
+
+    return end;
+}
+
 static void mmu_add_default_mappings(void)
 {
     ram_base = ALIGN_DOWN(cur_boot_args.phys_base, BIT(32));
     uint64_t ram_size = cur_boot_args.mem_size + cur_boot_args.phys_base - ram_base;
     ram_size = ALIGN_DOWN(ram_size, PAGE_SIZE);
+    mmu_ctrr_l3_end = mmu_probe_ctrr_l3_end();
 
     printf("MMU: RAM base: 0x%lx\n", ram_base);
     printf("MMU: Top of normal RAM: 0x%lx\n", ram_base + ram_size);
