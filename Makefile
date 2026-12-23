@@ -214,7 +214,10 @@ TARGET_RAW := m1n1.bin
 DEPDIR := build/.deps
 
 .PHONY: all clean format invoke_cc always_rebuild
-all: build/$(TARGET) build/$(TARGET_RAW)
+all: build/$(TARGET) build/$(TARGET).gz \
+     build/$(NAME)-96.macho build/$(NAME)-96.macho.gz \
+     build/$(NAME)-128.macho build/$(NAME)-128.macho.gz \
+     build/$(TARGET_RAW)
 clean:
 	rm -rf build/* build/.deps
 format:
@@ -264,6 +267,18 @@ EXEC_POOL_SIZE ?= 128M
 build/$(NAME).macho: build/$(NAME).bin tools/macho.py
 	$(QUIET)echo "  MACHO $@"
 	$(QUIET)python3 tools/macho.py --exec-size $(EXEC_POOL_SIZE) $< $@
+
+build/$(NAME)-96.macho: build/$(NAME).bin tools/macho.py
+	$(QUIET)echo "  MACHO $@"
+	$(QUIET)python3 tools/macho.py --exec-size 96M $< $@
+
+build/$(NAME)-128.macho: build/$(NAME).bin tools/macho.py
+	$(QUIET)echo "  MACHO $@"
+	$(QUIET)python3 tools/macho.py --exec-size 128M $< $@
+
+build/%.macho.gz: build/%.macho
+	$(QUIET)echo "  GZIP  $@"
+	$(QUIET)gzip -n -9 -c $< > $@
 
 ifeq ($(LOGO),)
 build/$(NAME).bin: build/$(NAME).elf
