@@ -259,9 +259,11 @@ build/$(NAME).elf: $(BUILD_ALL_OBJS) m1n1-raw.ld
 	$(QUIET)echo "  LD    $@"
 	$(QUIET)$(LD) -T m1n1-raw.ld $(LDFLAGS) -o $@ $(BUILD_ALL_OBJS)
 
+EXEC_POOL_SIZE ?= 128M
+
 build/$(NAME).macho: build/$(NAME).bin tools/macho.py
 	$(QUIET)echo "  MACHO $@"
-	$(QUIET)python3 tools/macho.py $< $@
+	$(QUIET)python3 tools/macho.py --exec-size $(EXEC_POOL_SIZE) $< $@
 
 ifeq ($(LOGO),)
 build/$(NAME).bin: build/$(NAME).elf
