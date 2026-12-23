@@ -2210,6 +2210,42 @@ static int dt_reserve_asc_firmware(const char *adt_path, const char *adt_path_al
     return 0;
 }
 
+static int dt_reserve_optional_asc_firmware(const char *adt_path, const char *adt_path_alt,
+                                            const char *fdt_path, bool remap, u64 base)
+{
+    if (!fdt_get_alias(dt, fdt_path))
+        return 0;
+
+    int fdt_node = fdt_path_offset(dt, fdt_path);
+    if (fdt_node < 0) {
+        printf("FDT: '%s' not found\n", fdt_path);
+        return 0;
+    }
+
+    const char *status = fdt_getprop(dt, fdt_node, "status", NULL);
+    if (status && !strcmp(status, "disabled"))
+        return 0;
+
+    int adt_node = adt_path_offset(adt, adt_path);
+    if (adt_node < 0 && adt_path_alt)
+        adt_node = adt_path_offset(adt, adt_path_alt);
+    if (adt_node < 0) {
+        printf("ADT: '%s' not found, disabling FDT '%s'\n", adt_path, fdt_path);
+        if (fdt_setprop_string(dt, fdt_node, "status", "disabled") < 0)
+            bail("FDT: failed to disable '%s'\n", fdt_path);
+        return 0;
+    }
+
+    if (dt_reserve_asc_firmware(adt_path, adt_path_alt, fdt_path, remap, base)) {
+        printf("FDT: failed to reserve ASC firmware for '%s', disabling\n", fdt_path);
+        fdt_node = fdt_path_offset(dt, fdt_path);
+        if (fdt_node >= 0 && fdt_setprop_string(dt, fdt_node, "status", "disabled") < 0)
+            bail("FDT: failed to disable '%s'\n", fdt_path);
+    }
+
+    return 0;
+}
+
 static const char dcpext_aliases[][8] = {
     "dcpext",  "dcpext0", "dcpext1", "dcpext2", "dcpext3",
     "dcpext4", "dcpext5", "dcpext6", "dcpext7",
@@ -3319,17 +3355,13 @@ int kboot_prepare_dt(void *fdt)
         return -1;
     if (dt_setup_sio())
         return -1;
-    if (fdt_get_alias(dt, "ane") &&
-        dt_reserve_asc_firmware("/arm-io/ane", "/arm-io/ane0", "ane", true, 0))
+    if (dt_reserve_optional_asc_firmware("/arm-io/ane", "/arm-io/ane0", "ane", true, 0))
         return -1;
-    if (fdt_get_alias(dt, "ave") &&
-        dt_reserve_asc_firmware("/arm-io/ave", NULL, "ave", true, 0))
+    if (dt_reserve_optional_asc_firmware("/arm-io/ave", NULL, "ave", true, 0))
         return -1;
-    if (fdt_get_alias(dt, "ave0") &&
-        dt_reserve_asc_firmware("/arm-io/ave0", NULL, "ave0", true, 0))
+    if (dt_reserve_optional_asc_firmware("/arm-io/ave0", NULL, "ave0", true, 0))
         return -1;
-    if (fdt_get_alias(dt, "ave1") &&
-        dt_reserve_asc_firmware("/arm-io/ave1", NULL, "ave1", true, 0))
+    if (dt_reserve_optional_asc_firmware("/arm-io/ave1", NULL, "ave1", true, 0))
         return -1;
     if (dt_reserve_asc_firmware("/arm-io/isp", "/arm-io/isp0", "isp", false, isp_iova_base()))
         return -1;
