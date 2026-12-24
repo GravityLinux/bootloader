@@ -47,6 +47,7 @@ CACHE_RANGE_OP(dc_cvau_range, "dc cvau")
 CACHE_RANGE_OP(dc_civac_range, "dc civac")
 
 extern u8 _stack_top[];
+extern u8 _stack_bot[];
 
 uint64_t ram_base = 0;
 static uint64_t mmu_ctrr_l3_end = 0;
@@ -917,48 +918,85 @@ void mmu_init(void)
 
 static void mmu_secondary_setup(void)
 {
+    /*
+     * Pure-register leaf function (no stack spills/reloads across write_sctlr):
+     * On multi-cluster SoCs with SLC enabled, pre-MMU non-cacheable stores to
+     * the secondary stack bypass SLC, so reloading FP/LR right after enabling
+     * SCTLR.{M,C} can hit stale data.
+     */
     mmu_configure();
     if (cpu_features->mmu_sprr)
         mmu_init_sprr();
 
-    // Enable EL0 memory access by EL1
-    if (supports_pan())
+    if ((mrs(ID_AA64MMFR1_EL1) >> 20) & 0xfU)
         msr(PAN, 0);
 
-    // RES1 bits
     u64 sctlr = SCTLR_LSMAOE | SCTLR_nTLSMD | SCTLR_TSCXT | SCTLR_ITD;
-    // Configure translation
     sctlr |= SCTLR_I | SCTLR_C | SCTLR_M | SCTLR_SPAN;
 
-    /*
-     * m1n1 issues #463 and #480 show that we sometimes crash with an invalid LR restored from
-     * a previous stackframe when returning from this function. The invalid value comes from this
-     * same core which points to some caching or load/store ordering issue.
-     * Two possible causes:
-     * 1) Until this point, this core's stack was only ever accessed as Device-nGnRnE since
-     *    both MMU and caches were off. These are treated as outer sharable.
-     *    Once we switch SCTRL.{C,M} on, any subsequent load is now Normal-NB and goes through
-     *    the caches. Without any barries inbetween, these loads are specifically not ordered
-     *    against the previous stores which may not have completed all the way to DRAM and result
-     *    in stale loads. Adding a dsb sy ensures all these stores are completed before we turn
-     *    on the MMU.
-     * 2) Additionally, this core's stack is already mapped as Normal memory for at least the
-     *    primary core and while it's not accessed directly there might still be speculative loads
-     *    at just the wrong time resulting in a stale cache line with the previous stack frame.
-     *    Invalidate the cache for our stack before enabling the MMU to prevent this.
-     * It's not clear which of these two actually caused the issue because dsb sy already seems to
-     * prevent it and that barrier is required after the cache invalidation anyway. Let's just do
-     * both to be safe since this code only runs once after a core is started for the first time.
-     */
-    sysop("dsb sy"); // ensure all stores to RAM with Device-nGnRnE semantics are completed
-    dc_ivac_range(secondary_stacks[smp_id()], SECONDARY_STACK_SIZE);
-    sysop("dsb sy"); // ensure cache invalidation is completed
+    sysop("dsb sy");
+    sysop("ic iallu");
+    sysop("dsb sy");
+    sysop("isb");
 
     write_sctlr(sctlr);
 }
 
+void mmu_resume_primary(void)
+{
+    mmu_configure();
+    if (cpu_features->mmu_sprr)
+        mmu_init_sprr();
+
+    if (supports_pan())
+        msr(PAN, 0);
+
+    u64 sctlr = SCTLR_LSMAOE | SCTLR_nTLSMD | SCTLR_TSCXT | SCTLR_ITD;
+    sctlr |= SCTLR_I | SCTLR_C | SCTLR_M | SCTLR_SPAN;
+
+    sysop("dsb sy");
+    dc_ivac_range(_stack_top, (size_t)(_stack_bot - _stack_top));
+    sysop("dsb sy");
+
+    write_sctlr(sctlr);
+}
+
+static void mmu_clean_pagetables_poc(void)
+{
+    extern char _rodata_end[];
+    dc_civac_range(_rodata_end, (size_t)((u64)_stack_top - (u64)_rodata_end));
+    if (!mmu_pt_L0) {
+        sysop("dsb sy");
+        return;
+    }
+    dc_civac_range(mmu_pt_L0, ENTRIES_PER_L0_TABLE * sizeof(u64));
+    for (u64 l0i = 0; l0i < ENTRIES_PER_L0_TABLE; l0i++) {
+        u64 l0d = mmu_pt_L0[l0i];
+        if (!L0_IS_TABLE(l0d))
+            continue;
+        u64 *l1 = (u64 *)(l0d & PTE_TARGET_MASK);
+        dc_civac_range(l1, ENTRIES_PER_L1_TABLE * sizeof(u64));
+        for (u64 l1i = 0; l1i < ENTRIES_PER_L1_TABLE; l1i++) {
+            u64 l1d = l1[l1i];
+            if (!L1_IS_TABLE(l1d))
+                continue;
+            u64 *l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+            dc_civac_range(l2, ENTRIES_PER_L2_TABLE * sizeof(u64));
+            for (u64 l2i = 0; l2i < ENTRIES_PER_L2_TABLE; l2i++) {
+                u64 l2d = l2[l2i];
+                if (!L2_IS_TABLE(l2d))
+                    continue;
+                u64 *l3 = (u64 *)(l2d & PTE_TARGET_MASK);
+                dc_civac_range(l3, ENTRIES_PER_L3_TABLE * sizeof(u64));
+            }
+        }
+    }
+    sysop("dsb sy");
+}
+
 void mmu_init_secondary(int cpu)
 {
+    mmu_clean_pagetables_poc();
     smp_call4(cpu, mmu_secondary_setup, 0, 0, 0, 0);
     smp_wait(cpu);
 }
