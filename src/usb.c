@@ -356,6 +356,11 @@ void usb_spmi_init(void)
     usb_is_initialized = true;
 }
 
+void usb_reset_init(void)
+{
+    usb_is_initialized = false;
+}
+
 static int usb_init_i2c(const char *i2c_path)
 {
     char hpm_path[MAX_HPM_PATH_LEN];
@@ -517,28 +522,32 @@ void usb_hpm_restore_irqs(bool force)
     usb_i2c_restore_irqs("/arm-io/i2c0", force);
 }
 
+void usb_iodev_init_port(int i)
+{
+    if (i < 0 || i >= USB_IODEV_COUNT)
+        return;
+
+    dwc3_dev_t *opaque = usb_iodev_bringup(i);
+    if (!opaque)
+        return;
+
+    struct iodev *usb_iodev = memalign(SPINLOCK_ALIGN, sizeof(*usb_iodev));
+    if (!usb_iodev)
+        return;
+
+    usb_iodev->ops = &iodev_usb_ops;
+    usb_iodev->opaque = opaque;
+    usb_iodev->usage = USAGE_CONSOLE | USAGE_UARTPROXY;
+    spin_init(&usb_iodev->lock);
+
+    iodev_register_device(IODEV_USB0 + i, usb_iodev);
+    printf("USB%d: initialized at %p\n", i, opaque);
+}
+
 void usb_iodev_init(void)
 {
-    for (int i = FIRST_USB_IODEV; i < USB_IODEV_COUNT; i++) {
-        dwc3_dev_t *opaque;
-        struct iodev *usb_iodev;
-
-        opaque = usb_iodev_bringup(i);
-        if (!opaque)
-            continue;
-
-        usb_iodev = memalign(SPINLOCK_ALIGN, sizeof(*usb_iodev));
-        if (!usb_iodev)
-            continue;
-
-        usb_iodev->ops = &iodev_usb_ops;
-        usb_iodev->opaque = opaque;
-        usb_iodev->usage = USAGE_CONSOLE | USAGE_UARTPROXY;
-        spin_init(&usb_iodev->lock);
-
-        iodev_register_device(IODEV_USB0 + i, usb_iodev);
-        printf("USB%d: initialized at %p\n", i, opaque);
-    }
+    for (int i = FIRST_USB_IODEV; i < USB_IODEV_COUNT; i++)
+        usb_iodev_init_port(i);
 }
 
 void usb_iodev_shutdown(void)

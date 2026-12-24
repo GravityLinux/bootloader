@@ -726,7 +726,7 @@ static int pcie_init_controller(int controller, const char *path)
             write32(state->port_base[port] + 0x13c, 0x10);
             write32(state->port_base[port] + 0x800, 0x100100);
             write32(state->port_base[port] + 0x808, 0x1000ff);
-            if (state->pcie_regs->type == APCIE_T6050)
+            if (state->pcie_regs->type == APCIE_T6050 || state->pcie_regs->type == APCIE_T8142)
                 write32(state->port_base[port] + 0x82c, BIT(16));
             else
                 write32(state->port_base[port] + 0x82c, 0x0);
@@ -791,7 +791,7 @@ static int pcie_init_controller(int controller, const char *path)
             set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x400);
 
             set32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
-            if (state->pcie_regs->type == APCIE_T6050) {
+            if (state->pcie_regs->type == APCIE_T6050 || state->pcie_regs->type == APCIE_T8142) {
                 if (poll32(state->port_base[port] + 0xa8, BIT(0), BIT(0), 250000)) {
                     printf("pcie: Port reset handshake timed out on %s\n", bridge);
                     return -1;
@@ -949,6 +949,13 @@ int pcie_init(void)
         pcie_initialized = true;
 
     return success ? 0 : -1;
+}
+
+void pcie_mark_uninitialized(void)
+{
+    for (u32 controller = 0; controller < NUM_CONTROLLERS; controller++)
+        controllers[controller].initialized = false;
+    pcie_initialized = false;
 }
 
 int pcie_shutdown(void)

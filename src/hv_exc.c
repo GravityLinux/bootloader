@@ -33,6 +33,11 @@ struct hv_pcpu_data {
 
 struct hv_pcpu_data pcpu[MAX_CPUS];
 
+void hv_exc_reset_pcpu(void)
+{
+    memset(pcpu, 0, sizeof(pcpu));
+}
+
 /* Track EL2/proxy time hidden from the guest. */
 static u64 stolen_time = 0;
 

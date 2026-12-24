@@ -28,11 +28,13 @@
 #define RVBAR_ADDR GENMASK(47, 12)
 
 struct spin_table {
-    u64 mpidr;
-    u64 flag;
-    u64 target;
-    u64 args[4];
-    u64 retval;
+    volatile u64 mpidr;
+    volatile u64 flag;
+    u8 _pad0[48];
+    volatile u64 target;
+    volatile u64 args[4];
+    volatile u64 retval;
+    u8 _pad1[16];
 } __attribute__((aligned(64)));
 
 void *_reset_stack;
@@ -45,15 +47,20 @@ u8 dummy_stack_el1[DUMMY_STACK_SIZE]; // EL1 stack if EL3 exists
 u8 *secondary_stacks[MAX_CPUS] = {dummy_stack};
 u8 *secondary_stacks_el3[MAX_EL3_CPUS];
 
-static volatile bool wfe_mode __attribute__((aligned(64))) = false;
+static volatile bool wfe_mode __attribute__((aligned(64))) = true;
 
 static volatile int target_cpu __attribute__((aligned(64)));
 static int cpu_nodes[MAX_CPUS];
+static u32 cpu_regs[MAX_CPUS];
+static u32 cpu_core_masks[MAX_CPUS];
 static struct spin_table spin_table[MAX_CPUS];
 static u64 pmgr_reg;
 static u64 cpu_start_off;
 
 extern u8 _vectors_start[0];
+extern u8 _stack_top[0];
+extern u8 _stack_bot[0];
+extern char _rodata_end[];
 int boot_cpu_idx = -1;
 u64 boot_cpu_mpidr = 0;
 
@@ -102,6 +109,8 @@ void smp_secondary_entry(void)
         sysop("dmb sy");
         me->target = 0;
         sysop("dmb sy");
+        dc_civac_range(me, sizeof(*me));
+        sysop("dsb sy");
     }
 }
 
@@ -155,6 +164,8 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u32 core_ma
     dc_civac_range(&spin_table[index], sizeof(struct spin_table));
     dc_civac_range((void *)&target_cpu, sizeof(target_cpu));
     secondary_stacks[index] = memalign(0x4000, SECONDARY_STACK_SIZE);
+    dc_civac_range(secondary_stacks[index], SECONDARY_STACK_SIZE);
+    dc_civac_range(&secondary_stacks[index], sizeof(void *));
     if (has_el3()) {
         secondary_stacks_el3[index] = memalign(0x4000, SECONDARY_STACK_SIZE);
         _reset_stack = secondary_stacks_el3[index] + SECONDARY_STACK_SIZE; // EL3
@@ -360,6 +371,9 @@ void smp_start_secondaries(void)
                     msr(TPIDR_EL2, boot_cpu_idx);
                 else
                     msr(TPIDR_EL1, boot_cpu_idx);
+                dc_civac_range(&boot_cpu_idx, sizeof(boot_cpu_idx));
+                dc_civac_range(&boot_cpu_mpidr, sizeof(boot_cpu_mpidr));
+                sysop("dsb sy");
                 break;
             }
         }
@@ -411,6 +425,9 @@ void smp_start_secondaries(void)
         u8 die = FIELD_GET(CPU_REG_DIE, reg);
         u32 core_mask = smp_cpu_core_mask(cpu_node, cluster, core);
 
+        cpu_regs[i] = reg;
+        cpu_core_masks[i] = core_mask;
+
         smp_start_cpu(i, die, cluster, core, core_mask, cpu_impl_reg[0], pmgr_reg + cpu_start_off);
     }
 }
@@ -454,6 +471,123 @@ void smp_stop_secondaries(bool deep_sleep)
         smp_stop_cpu(i, die, cluster, core, core_mask, cpu_impl_reg[0], pmgr_reg + cpu_start_off,
                      deep_sleep);
     }
+}
+
+void smp_reset_secondaries(void)
+{
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (i == boot_cpu_idx)
+            continue;
+        spin_table[i].flag = 0;
+        spin_table[i].target = 0;
+    }
+    dc_civac_range(spin_table, sizeof(spin_table));
+    sysop("dsb sy");
+}
+
+void smp_mark_dead(int cpu)
+{
+    if (cpu < 0 || cpu >= MAX_CPUS || cpu == boot_cpu_idx)
+        return;
+    spin_table[cpu].flag = 0;
+    spin_table[cpu].target = 0;
+    dc_civac_range(&spin_table[cpu], sizeof(struct spin_table));
+    sysop("dsb sy");
+}
+
+bool smp_relaunch_secondary(int index)
+{
+    if (index < 0 || index >= MAX_CPUS || index == boot_cpu_idx)
+        return false;
+
+    int cpu_node = cpu_nodes[index];
+    if (!cpu_node)
+        return false;
+
+    if (spin_table[index].flag)
+        return true;
+
+    u32 reg = cpu_regs[index];
+    u32 core_mask = cpu_core_masks[index];
+    if (!core_mask) {
+        if (ADT_GETPROP(adt, cpu_node, "reg", &reg) < 0)
+            return false;
+        u8 c = FIELD_GET(CPU_REG_CORE, reg);
+        u8 cl = FIELD_GET(CPU_REG_CLUSTER, reg);
+        core_mask = smp_cpu_core_mask(cpu_node, cl, c);
+        cpu_regs[index] = reg;
+        cpu_core_masks[index] = core_mask;
+    }
+
+    u8 core = FIELD_GET(CPU_REG_CORE, reg);
+    u8 cluster = FIELD_GET(CPU_REG_CLUSTER, reg);
+    u8 die = FIELD_GET(CPU_REG_DIE, reg);
+
+    if (!secondary_stacks[index] || secondary_stacks[index] == dummy_stack)
+        secondary_stacks[index] = memalign(0x4000, SECONDARY_STACK_SIZE);
+    dc_civac_range(secondary_stacks[index], SECONDARY_STACK_SIZE);
+    dc_civac_range(&secondary_stacks[index], sizeof(void *));
+
+    memset(&spin_table[index], 0, sizeof(struct spin_table));
+    target_cpu = index;
+    _reset_stack = secondary_stacks[index] + SECONDARY_STACK_SIZE;
+
+    dc_civac_range(_rodata_end, (size_t)((char *)_stack_top - _rodata_end));
+    dc_civac_range(&spin_table[index], sizeof(struct spin_table));
+    dc_civac_range((void *)&target_cpu, sizeof(target_cpu));
+    dc_civac_range(&_reset_stack, sizeof(void *));
+    dc_civac_range(&boot_cpu_idx, sizeof(boot_cpu_idx));
+    dc_civac_range(&boot_cpu_mpidr, sizeof(boot_cpu_mpidr));
+    dc_civac_range((void *)&wfe_mode, sizeof(wfe_mode));
+    sysop("dsb sy");
+
+    u64 cpu_start_base = pmgr_reg + cpu_start_off + die * PMGR_DIE_OFFSET;
+    write32(cpu_start_base + 0x4, core_mask);
+    write32(cpu_start_base + 0x8 + 4 * cluster, 1U << core);
+    sysop("dsb sy");
+
+    int i;
+    for (i = 0; i < 200; i++) {
+        dc_civac_range(&spin_table[index], sizeof(struct spin_table));
+        sysop("dsb sy");
+        if (spin_table[index].flag)
+            break;
+        udelay(500);
+    }
+
+    _reset_stack = _stack_bot;
+    dc_civac_range(&_reset_stack, sizeof(void *));
+    sysop("dsb sy");
+
+    return i < 200;
+}
+
+void smp_request_cpu_stop(int index)
+{
+    if (index < 0 || index >= MAX_CPUS || index == boot_cpu_idx)
+        return;
+
+    int cpu_node = cpu_nodes[index];
+    if (!cpu_node || !pmgr_reg)
+        return;
+
+    u32 reg = cpu_regs[index];
+    u32 core_mask = cpu_core_masks[index];
+    if (!core_mask) {
+        if (ADT_GETPROP(adt, cpu_node, "reg", &reg) < 0)
+            return;
+        u8 c = FIELD_GET(CPU_REG_CORE, reg);
+        u8 cl = FIELD_GET(CPU_REG_CLUSTER, reg);
+        core_mask = smp_cpu_core_mask(cpu_node, cl, c);
+        cpu_regs[index] = reg;
+        cpu_core_masks[index] = core_mask;
+    }
+
+    u8 die = FIELD_GET(CPU_REG_DIE, reg);
+
+    u64 cpu_start_base = pmgr_reg + cpu_start_off + die * PMGR_DIE_OFFSET;
+    write32(cpu_start_base + 0x0, core_mask);
+    sysop("dsb sy");
 }
 
 void smp_send_ipi(int cpu)
