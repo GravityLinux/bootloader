@@ -312,15 +312,40 @@ int payload_run(void)
     }
 
     void *p = _payload_start;
+    u64 payload_end = (u64)_end;
 
-    while (p)
-        p = load_one_payload(p, 0);
+    while (p) {
+        void *next = load_one_payload(p, 0);
+        if ((u64)p > payload_end)
+            payload_end = (u64)p;
+        if (next && (u64)next > payload_end)
+            payload_end = (u64)next;
+        p = next;
+    }
 
     if (chainload_spec) {
         return chainload_load(chainload_spec, chosen, chosen_cnt);
     }
 
     if (kernel && fdt) {
+        u64 ctxr_start = 0, ctxr_end = 0;
+        if (kboot_ctxr_d_range(&ctxr_start, &ctxr_end) &&
+            ((u64)kernel < ctxr_start || (u64)kernel + kernel->image_size > ctxr_end)) {
+            u64 dest = ALIGN_UP(max(ctxr_start, payload_end + 0x10000), KERNEL_ALIGN);
+            if (dest + kernel->image_size > ctxr_end) {
+                printf("ERROR: Kernel image (0x%lx bytes) does not fit inside CTXR-D "
+                       "0x%lx..0x%lx (min=0x%lx)\n",
+                       kernel->image_size, ctxr_start, ctxr_end, dest);
+                return -1;
+            }
+            printf("payload: Placing kernel at 0x%lx..0x%lx inside CTXR-D\n", dest,
+                   dest + kernel->image_size);
+            memmove((void *)dest, kernel, kernel->image_size);
+            dc_civac_range((void *)dest, kernel->image_size);
+            ic_ivau_range((void *)dest, kernel->image_size);
+            kernel = (struct kernel_header *)dest;
+        }
+        kboot_set_kernel_range((u64)kernel, kernel->image_size);
         cpufreq_init();
         smp_start_secondaries();
         mitigations_perform();
