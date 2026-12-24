@@ -6,6 +6,7 @@
 #include "adt.h"
 #include "chickens.h"
 #include "cpu_regs.h"
+#include "kboot.h"
 #include "malloc.h"
 #include "memory.h"
 #include "nvme.h"
@@ -47,18 +48,8 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
         return -1;
     }
 
-    bool ctxr_locked = false;
     u64 ctxr_start = 0, ctxr_end = 0;
-    if (cpu_features->macho_unlocked && in_el2()) {
-        u64 ctxr_ctl = mrs(SYS_IMP_APL_CTXR_D_CTL_EL2);
-        if ((ctxr_ctl & CTXR_CTL_LOCK) &&
-            (ctxr_ctl & CTXR_CTL_EL2_MASK) == CTXR_CTL_EL2_INSIDE) {
-            u64 page_size = get_page_size();
-            ctxr_start = ALIGN_DOWN(mrs(SYS_IMP_APL_CTXR_D_LOWER_EL2), page_size);
-            ctxr_end = ALIGN_UP(mrs(SYS_IMP_APL_CTXR_D_UPPER_EL2) + SZ_4K, page_size);
-            ctxr_locked = true;
-        }
-    }
+    bool ctxr_locked = kboot_ctxr_d_range(&ctxr_start, &ctxr_end);
 
     // SEPFW: keep outside CTXR-D when locked so restricted-exec-pool never overlaps it.
     size_t sepfw_off = 0;
