@@ -52,9 +52,13 @@ if not args.no_sepfw:
     if hasattr(u.adt["chosen"]["memory-map"], "preoslog"):
         preoslog_start, preoslog_size = u.adt["chosen"]["memory-map"].preoslog
 
+ctxr_macho = (u.ba.top_of_kernel_data - u.base) >= 0x4000000
+keep_sepfw_in_place = ctxr_macho and sepfw_start >= (new_base + 0x4000000)
+
 image_size = align(len(image))
 sepfw_off = image_size
-image_size += align(sepfw_length)
+if not keep_sepfw_in_place:
+    image_size += align(sepfw_length)
 preoslog_off = image_size
 image_size += align(preoslog_size)
 bootargs_off = image_size
@@ -78,10 +82,11 @@ u.compressed_writemem(image_addr, image, True)
 p.dc_cvau(image_addr, len(image))
 
 if not args.no_sepfw:
-    print(f"Copying SEPFW (0x{sepfw_length:x} bytes)...")
-    p.memcpy8(image_addr + sepfw_off, sepfw_start, sepfw_length)
+    if not keep_sepfw_in_place:
+        print(f"Copying SEPFW (0x{sepfw_length:x} bytes)...")
+        p.memcpy8(image_addr + sepfw_off, sepfw_start, sepfw_length)
+        u.adt["chosen"]["memory-map"].SEPFW = (new_base + sepfw_off, sepfw_length)
     print(f"Adjusting addresses in ADT...")
-    u.adt["chosen"]["memory-map"].SEPFW = (new_base + sepfw_off, sepfw_length)
     u.adt["chosen"]["memory-map"].BootArgs = (new_base + bootargs_off, bootargs_size)
     if hasattr(u.adt["chosen"]["memory-map"], "preoslog"):
         p.memcpy8(image_addr + preoslog_off, preoslog_start, preoslog_size)
@@ -153,6 +158,10 @@ elif tba.revision == 3:
 
 print(f"Copying stub...")
 
+stub_addr = image_addr + image_size
+if ctxr_macho:
+    stub_addr = align(max(new_base + image_size, new_base + 0x2000000))
+
 stub = asm.ARMAsm(f"""
 1:
         ldp x4, x5, [x1], #16
@@ -165,7 +174,7 @@ stub = asm.ARMAsm(f"""
 
         ldr x1, ={entry}
         br x1
-""", image_addr + image_size)
+""", stub_addr)
 
 iface.writemem(stub.addr, stub.data)
 p.dc_cvau(stub.addr, stub.len)
