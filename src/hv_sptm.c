@@ -37,6 +37,7 @@
 #include "smp.h"
 #include "spmi.h"
 #include "string.h"
+#include "tps6598x.h"
 #include "uart.h"
 #include "uartproxy.h"
 #include "usb.h"
@@ -615,7 +616,8 @@ void hv_sptm_teardown_cpu(void)
 
     if (sptm_host_gl2_active) {
         msr_sync(SYS_IMP_APL_GXF_CONFIG_EL1, 0);
-        msr_sync(SYS_IMP_APL_SPRR_CONFIG_EL1, 0);
+        if (!cpu_features->mmu_sprr)
+            msr_sync(SYS_IMP_APL_SPRR_CONFIG_EL1, 0);
     }
 }
 
@@ -1729,15 +1731,105 @@ static u32 sptm_cpu_reg[MAX_CPUS];
 static bool sptm_cpu_valid[MAX_CPUS];
 static u64 sptm_guest_rvbars[MAX_CPUS];
 static u64 sptm_cpustart_base;
-static u64 sptm_wdt0_ctl;
-static u64 sptm_wdt2_ctl;
+static u64 sptm_aon_commit_addr;
+static u64 sptm_wdt0_base;
+static u64 sptm_wdt2_reg;
+
+/* Generic EL2 MMIO ring-buffer tracer + resume trace-stop timer state */
+static struct hv_sptm_trace_evt *sptm_trace_buf;
+static u64 sptm_trace_cap;
+static volatile u64 sptm_trace_count;
+static volatile u32 sptm_trace_phase;
+static volatile bool sptm_trace_active;
+static u64 sptm_trace_flags;
+static u64 sptm_trace_stop_secs;
+static u64 sptm_smc_mbox_send1;
+static u64 sptm_smc_shmem_pa;
+static volatile bool sptm_trace_stop_armed;
+
+u64 hv_sptm_get_mailbox(void)
+{
+    return SPTM_WAKE_MAILBOX;
+}
+
+static inline void sptm_trace_push(u64 ipa, u64 val, bool write, int width, u32 kind, u32 pc_lo)
+{
+    if (!sptm_trace_buf || !sptm_trace_cap)
+        return;
+    u64 idx = __atomic_fetch_add(&sptm_trace_count, 1ULL, __ATOMIC_RELAXED);
+    struct hv_sptm_trace_evt *e = &sptm_trace_buf[idx % sptm_trace_cap];
+    e->cntpct = mrs(CNTPCT_EL0);
+    e->ipa = ipa;
+    e->val = val;
+    e->flags = (write ? HV_SPTM_EVT_WRITE : 0U) |
+               (((u32)width & 7U) << HV_SPTM_EVT_WIDTH_SHIFT) |
+               (((u32)smp_id() & 0xffU) << HV_SPTM_EVT_CPU_SHIFT) |
+               (((u32)sptm_trace_phase & 0xfffU) << HV_SPTM_EVT_PHASE_SHIFT) |
+               ((kind & 0xfU) << HV_SPTM_EVT_KIND_SHIFT);
+    e->pc_lo = pc_lo;
+}
+
+static inline void sptm_trace_record(u64 ipa, u64 val, bool write, int width, u32 kind, u32 pc_lo)
+{
+    if (!sptm_trace_active)
+        return;
+    sptm_trace_push(ipa, val, write, width, kind, pc_lo);
+}
+
+static void sptm_trace_flush_to_mbox(void)
+{
+    if (!sptm_trace_buf || !sptm_trace_cap)
+        return;
+    u64 cnt = __atomic_load_n(&sptm_trace_count, __ATOMIC_ACQUIRE);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_COUNT, cnt);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_PHASE, sptm_trace_phase);
+    dc_civac_range((void *)SPTM_WAKE_MAILBOX, 0x100);
+    u64 n = cnt < sptm_trace_cap ? cnt : sptm_trace_cap;
+    if (n > 0)
+        dc_civac_range(sptm_trace_buf, (size_t)(n * sizeof(struct hv_sptm_trace_evt)));
+    sysop("dsb sy");
+}
+
+static bool sptm_trace_hook_impl(struct exc_info *ctx, u64 ipa, u64 *val, bool write, int width,
+                                 bool log_reads)
+{
+    u32 pc_lo = ctx ? (u32)ctx->elr : 0;
+
+    /* Capture SMC shared-memory header before doorbell write lets SMC overwrite it */
+    if (write && sptm_trace_active && sptm_smc_mbox_send1 && ipa == sptm_smc_mbox_send1 &&
+        sptm_smc_shmem_pa) {
+        sptm_trace_record(sptm_smc_shmem_pa, read64(sptm_smc_shmem_pa), true, 3, 1, pc_lo);
+        sptm_trace_record(sptm_smc_shmem_pa + 8ULL, read64(sptm_smc_shmem_pa + 8ULL), true, 3, 1,
+                          pc_lo);
+    }
+
+    bool ok = hv_pa_rw(ctx, ipa, val, write, width);
+    if (ok && sptm_trace_active && (write || log_reads))
+        sptm_trace_record(ipa, *val, write, width, 0, pc_lo);
+    return ok;
+}
+
+static bool sptm_trace_rw_hook(struct exc_info *ctx, u64 ipa, u64 *val, bool write, int width)
+{
+    return sptm_trace_hook_impl(ctx, ipa, val, write, width, true);
+}
+
+static bool sptm_trace_wo_hook(struct exc_info *ctx, u64 ipa, u64 *val, bool write, int width)
+{
+    return sptm_trace_hook_impl(ctx, ipa, val, write, width, false);
+}
 
 static void sptm_disarm_wdt(void)
 {
-    if (sptm_wdt0_ctl)
-        write32(sptm_wdt0_ctl, 0);
-    if (sptm_wdt2_ctl)
-        write32(sptm_wdt2_ctl, 0);
+    if (sptm_wdt0_base) {
+        write32(sptm_wdt0_base + 0x0cULL, 0);
+        write32(sptm_wdt0_base + 0x1cULL, 0);
+        write32(sptm_wdt0_base + 0x2cULL, 0);
+    }
+    if (sptm_wdt2_reg) {
+        write32(sptm_wdt2_reg, 0);
+        write32((sptm_wdt2_reg & ~0xfffULL) + 0x2cULL, 0);
+    }
     sysop("dsb sy");
 }
 
@@ -1791,6 +1883,7 @@ static bool sptm_cpustart_hook(struct exc_info *ctx, u64 ipa, u64 *val, bool wri
 
     u64 off = ipa - sptm_cpustart_base;
     u32 data = (u32)(*val);
+    sptm_trace_record(ipa, data, true, width, 0, ctx ? (u32)ctx->elr : 0);
 
     if (off == 0x00) {
         /* CPU_STOP: pass through to hardware so secondary cores power down for S2R */
@@ -1884,14 +1977,20 @@ static bool sptm_aon_commit_hook(struct exc_info *ctx, u64 ipa, u64 *val, bool w
 
     u32 v = (u32)(*val);
     if (v & 1U) {
-        if (read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE) == 1ULL ||
-            read64(SPTM_WAKE_MAILBOX + 0xA000ULL) != 0ULL) {
+        u64 wc = read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WAKE_COUNT);
+        if (wc == 0ULL || sptm_trace_active)
+            sptm_trace_push(SPTM_TRACE_IPA_COMMIT, v, true, width, 2, ctx ? (u32)ctx->elr : 0);
+        if (wc == 0ULL && (read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE) > 0ULL ||
+                           read64(SPTM_WAKE_MAILBOX + 0xA000ULL) != 0ULL)) {
             sptm_capture_pre_wfi_snapshot();
         }
+        sptm_trace_flush_to_mbox();
         /* Flush all EL2 hypervisor state & page tables to DRAM before S2R power-cut */
         _reset_stack = _stack_bot;
         dcsw_op_all(DCSW_OP_DCCISW);
         sysop("dsb sy");
+    } else {
+        sptm_trace_record(ipa, v, true, width, 0, ctx ? (u32)ctx->elr : 0);
     }
 
     write32(ipa, v);
@@ -1918,28 +2017,127 @@ static bool sptm_adt_get_u64_flex(int node, const char *prop, u64 *out)
     return false;
 }
 
+static void sptm_install_critical_hooks(void)
+{
+    if (sptm_amcc_base && sptm_amcc_stride && sptm_amcc_planes) {
+        for (u32 pl = 0; pl < sptm_amcc_planes; pl++)
+            hv_map_hook(sptm_amcc_base + pl * sptm_amcc_stride + 0xaa0, sptm_amcc_ctrr_hook, 0x50);
+    }
+    for (int cid = 0; cid < MAX_CPUS; cid++) {
+        if (sptm_cpu_valid[cid])
+            hv_map_hook(sptm_cpu_impl_reg[cid], sptm_rvbar_hook, 8);
+    }
+    if (sptm_cpustart_base)
+        hv_map_hook(sptm_cpustart_base, sptm_cpustart_hook, 0x20);
+    if (sptm_aon_commit_addr)
+        hv_map_hook(sptm_aon_commit_addr, sptm_aon_commit_hook, 4);
+}
+
+int hv_sptm_trace_setup(u64 buf_pa, u64 cap, u64 trace_stop_secs, u64 flags, u64 smc_mbox_send1,
+                        u64 smc_shmem_pa)
+{
+    sptm_trace_stop_secs = trace_stop_secs;
+    sptm_trace_flags = flags;
+    sptm_smc_mbox_send1 = smc_mbox_send1;
+    sptm_smc_shmem_pa = smc_shmem_pa;
+    sptm_trace_stop_armed = false;
+
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_STOP_SECS, trace_stop_secs);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_FLAGS, flags);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_FREQ, mrs(CNTFRQ_EL0));
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_WAKE_T, 0ULL);
+
+    if (buf_pa && cap) {
+        u64 bytes = cap * sizeof(struct hv_sptm_trace_evt);
+        sptm_trace_buf = (struct hv_sptm_trace_evt *)buf_pa;
+        sptm_trace_cap = cap;
+        sptm_trace_count = 0;
+        sptm_trace_phase = 0;
+        sptm_trace_active = false;
+        memset(sptm_trace_buf, 0, bytes);
+        hv_unmap(buf_pa, ALIGN_UP(bytes, SZ_16K));
+
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_MAGIC, SPTM_TRACE_MAGIC_VAL);
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_BUF, buf_pa);
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_CAP, cap);
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_COUNT, 0ULL);
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_PHASE, 0ULL);
+        printf("HV-SPTM: S2R ring buffer @ 0x%lx (%lu entries, %lu KiB, resume_stop=%lus, "
+               "flags=0x%lx)\n",
+               buf_pa, cap, bytes >> 10, trace_stop_secs, flags);
+    } else {
+        sptm_trace_buf = NULL;
+        sptm_trace_cap = 0;
+        sptm_trace_count = 0;
+        sptm_trace_phase = 0;
+        sptm_trace_active = false;
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_MAGIC, 0ULL);
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_BUF, 0ULL);
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_CAP, 0ULL);
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_COUNT, 0ULL);
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_PHASE, 0ULL);
+    }
+
+    dc_civac_range((void *)SPTM_WAKE_MAILBOX, 0x100);
+    sysop("dsb sy");
+    return 0;
+}
+
+int hv_sptm_trace_add_range(u64 ipa, u64 size, u64 flags)
+{
+    if (!size)
+        return -1;
+
+    hv_hook_t *hook = (flags & HV_SPTM_TRACE_WRITE_ONLY) ? sptm_trace_wo_hook : sptm_trace_rw_hook;
+    int ret = hv_map_hook(ipa, hook, size);
+    if (ret < 0)
+        return ret;
+
+    /* Never allow a user trace range to shadow critical detached S2R hooks */
+    if (sptm_detached)
+        sptm_install_critical_hooks();
+
+    sysop("dsb ishst");
+    sysop("tlbi vmalls12e1is");
+    sysop("dsb ish");
+    sysop("isb");
+    printf("HV-SPTM: S2R trace range 0x%lx..0x%lx (%s)\n", ipa, ipa + size,
+           (flags & HV_SPTM_TRACE_WRITE_ONLY) ? "W" : "RW");
+    return 0;
+}
+
+void hv_sptm_on_detached_timer(void)
+{
+    if (!sptm_trace_stop_armed || smp_id() != boot_cpu_idx)
+        return;
+
+    sptm_trace_stop_armed = false;
+    sptm_trace_active = false;
+    sptm_trace_push(SPTM_TRACE_IPA_TRACE_STOP, mrs(CNTPCT_EL0), true, 3, 2, 0);
+    sptm_trace_flush_to_mbox();
+}
+
 u64 hv_sptm_setup_detached(u64 ctrr_a_lo, u64 ctrr_a_hi, u64 ctrr_c_lo, u64 ctrr_c_hi,
                            u64 default_rvbar, u64 flags)
 {
     sptm_detached = true;
-    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE,
-            (flags & HV_SPTM_DETACHED_DROP_ON_WAKE) ? 1ULL : 0ULL);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE, flags & HV_SPTM_DETACHED_DROP_MASK);
 
     /* 0. Discover WDT control registers from ADT for emergency/drop-on-wake disarm */
-    sptm_wdt0_ctl = 0;
-    sptm_wdt2_ctl = 0;
+    sptm_wdt0_base = 0;
+    sptm_wdt2_reg = 0;
     int wdt_path[8];
     int wdt_node = adt_path_offset_trace(adt, "/arm-io/wdt", wdt_path);
     if (wdt_node >= 0) {
         u64 wdt_base = 0;
         if (adt_get_reg(adt, wdt_path, "reg", 0, &wdt_base, NULL) == 0 && wdt_base)
-            sptm_wdt0_ctl = wdt_base + 0x1cULL;
+            sptm_wdt0_base = wdt_base;
         u32 wdt_ver = 0;
         if (ADT_GETPROP(adt, wdt_node, "wdt-version", &wdt_ver) >= 0 &&
             (wdt_ver == 2 || wdt_ver == 3)) {
             u64 wdt2 = 0;
             if (adt_get_reg(adt, wdt_path, "reg", 2, &wdt2, NULL) == 0 && wdt2)
-                sptm_wdt2_ctl = wdt2;
+                sptm_wdt2_reg = wdt2;
         }
     }
 
@@ -2041,13 +2239,18 @@ u64 hv_sptm_setup_detached(u64 ctrr_a_lo, u64 ctrr_a_hi, u64 ctrr_c_lo, u64 ctrr
                    sptm_cpustart_base);
         }
 
-        u64 aon_pst_base = 0;
-        if (adt_get_reg(adt, pmgr_path, "reg", 31, &aon_pst_base, NULL) == 0 && aon_pst_base) {
-            u64 commit_addr = aon_pst_base + 0x4000ULL;
-            hv_map_hook(commit_addr, sptm_aon_commit_hook, 4);
-            printf("HV-SPTM: detached AON_PST_COMMIT hook installed @ 0x%lx\n", commit_addr);
+        u64 pmgr_aon_base = 0, pmgr_aon_size = 0;
+        sptm_aon_commit_addr = 0;
+        if (adt_get_reg(adt, pmgr_path, "reg", 1, &pmgr_aon_base, &pmgr_aon_size) == 0 &&
+            pmgr_aon_base && pmgr_aon_size >= 0x58000ULL) {
+            sptm_aon_commit_addr = pmgr_aon_base + 0x54000ULL;
+            hv_map_hook(sptm_aon_commit_addr, sptm_aon_commit_hook, 4);
+            printf("HV-SPTM: detached AON_PST_COMMIT hook installed @ 0x%lx\n",
+                   sptm_aon_commit_addr);
         }
     }
+
+    sptm_install_critical_hooks();
 
     sysop("dsb ishst");
     sysop("tlbi vmalls12e1is");
@@ -2073,14 +2276,24 @@ void hv_sptm_prepare_detached_entry(void)
            SPTM_WAKE_MAILBOX, read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE));
 
     sptm_park_secondaries = false;
+    sptm_trace_stop_armed = false;
+    sptm_trace_phase = 0;
+    sptm_trace_active = (sptm_trace_buf && sptm_trace_cap &&
+                         !(sptm_trace_flags & HV_SPTM_TRACE_ON_WAKE_ONLY));
     _reset_stack = _stack_bot;
     dc_civac_range(&_reset_stack, sizeof(_reset_stack));
     dc_civac_range(&boot_cpu_mpidr, sizeof(boot_cpu_mpidr));
     dc_civac_range(&boot_cpu_idx, sizeof(boot_cpu_idx));
     dc_civac_range(&sptm_enabled, sizeof(sptm_enabled));
     dc_civac_range(&sptm_detached, sizeof(sptm_detached));
-    dc_civac_range(&sptm_wdt0_ctl, sizeof(sptm_wdt0_ctl));
-    dc_civac_range(&sptm_wdt2_ctl, sizeof(sptm_wdt2_ctl));
+    dc_civac_range(&sptm_wdt0_base, sizeof(sptm_wdt0_base));
+    dc_civac_range(&sptm_wdt2_reg, sizeof(sptm_wdt2_reg));
+    dc_civac_range(&sptm_trace_buf, sizeof(sptm_trace_buf));
+    dc_civac_range(&sptm_trace_cap, sizeof(sptm_trace_cap));
+    dc_civac_range(&sptm_trace_flags, sizeof(sptm_trace_flags));
+    dc_civac_range(&sptm_trace_stop_secs, sizeof(sptm_trace_stop_secs));
+    dc_civac_range(&sptm_smc_mbox_send1, sizeof(sptm_smc_mbox_send1));
+    dc_civac_range(&sptm_smc_shmem_pa, sizeof(sptm_smc_shmem_pa));
     sysop("dsb sy");
 
     /* Relinquish USB proxy and debug UART so the guest owns all USB/ATC hardware for S2R */
@@ -2111,7 +2324,8 @@ void hv_sptm_wake_hpms_s0(void)
     ADT_FOREACH_CHILD(adt, child)
     {
         const char *name = adt_get_name(adt, child);
-        if (!name || memcmp(name, "hpm", 3) != 0)
+        if (!name || memcmp(name, "hpm", 3) != 0 || name[3] < '0' || name[3] > '3' ||
+            name[4] != '\0')
             continue;
 
         u32 len = 0;
@@ -2122,12 +2336,20 @@ void hv_sptm_wake_hpms_s0(void)
         bool dev_ace3 = is_ace3 || adt_is_compatible(adt, child, "usb-pd,ace3");
         u8 data_reg = dev_ace3 ? 0xa0U : 0x20U;
 
+        /* Cold-reset USB-C HPM back to USB2 device mode before forcing S0 */
+        tps6598x_spmi_reset(spmi, usid);
+
         spmi_send_wakeup(spmi, usid);
         mdelay(15);
 
         /* DATA1 (page 0x09) <- 0 (S0) */
         if (spmi_reg0_write(spmi, usid, 0x09) == 0) {
-            mdelay(2);
+            for (int t = 0; t < 50; t++) {
+                u8 st = 0;
+                if (spmi_ext_read(spmi, usid, 0x00, &st, 1) == 0 && st == 0x09)
+                    break;
+                mdelay(1);
+            }
             u8 zero = 0;
             spmi_ext_write(spmi, usid, data_reg, &zero, 1);
             if (dev_ace3)
@@ -2136,7 +2358,12 @@ void hv_sptm_wake_hpms_s0(void)
 
         /* CMD1 (page 0x08) <- "SSPS" */
         if (spmi_reg0_write(spmi, usid, 0x08) == 0) {
-            mdelay(2);
+            for (int t = 0; t < 50; t++) {
+                u8 st = 0;
+                if (spmi_ext_read(spmi, usid, 0x00, &st, 1) == 0 && st == 0x08)
+                    break;
+                mdelay(1);
+            }
             spmi_ext_write(spmi, usid, data_reg, (const u8 *)"SSPS", 4);
             if (dev_ace3)
                 spmi_reg0_write(spmi, usid, 0x08);
@@ -2149,7 +2376,10 @@ void hv_sptm_wake_hpms_s0(void)
 
 void hv_sptm_warm_resume_primary(void)
 {
-    if (read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE) == 1ULL) {
+    u64 drop_n = read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE);
+    u64 wc_next = read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WAKE_COUNT) + 1ULL;
+
+    if (drop_n > 0ULL && wc_next >= drop_n) {
         sptm_disarm_wdt();
         write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_MAGIC, 0x57414b455f485621ULL); /* "WAKE_HV!" */
         write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_CURRENTEL, mrs(CurrentEL));
@@ -2172,6 +2402,8 @@ void hv_sptm_warm_resume_primary(void)
     sysop("isb");
 
     mmu_resume_primary();
+    msr(VBAR_EL1, (u64)_vectors_start);
+    sysop("isb");
 
     msr(CNTP_CTL_EL0, 0);
     msr(CNTV_CTL_EL0, 0);
@@ -2201,11 +2433,27 @@ void hv_sptm_warm_resume_primary(void)
     sptm_apply_cpu_config(vcpu);
     hv_sptm_enter_prep();
 
-    u64 wc = read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WAKE_COUNT) + 1ULL;
-    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WAKE_COUNT, wc);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WAKE_COUNT, wc_next);
+
+    u64 entry = sptm_guest_rvbars[boot_cpu_idx];
+    sptm_trace_phase = (u32)wc_next;
+    if (wc_next == 1ULL)
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_TRACE_WAKE_T, mrs(CNTPCT_EL0));
+    if (sptm_trace_buf && sptm_trace_cap && wc_next == 1ULL) {
+        sptm_trace_active = true;
+        sptm_trace_push(SPTM_TRACE_IPA_WAKE, entry, true, 3, 2, 0);
+    }
 
     hv_apply_time_stealing_offset();
-    u64 entry = sptm_guest_rvbars[boot_cpu_idx];
+
+    if (sptm_trace_buf && sptm_trace_cap && sptm_trace_stop_secs > 0 && wc_next == 1ULL) {
+        u64 freq = mrs(CNTFRQ_EL0);
+        sptm_trace_stop_armed = true;
+        msr(CNTP_CVAL_EL0, mrs(CNTPCT_EL0) + sptm_trace_stop_secs * freq);
+        msr(CNTP_CTL_EL0, CNTx_CTL_ENABLE);
+        sysop("isb");
+    }
+
     hv_enter_guest(0, 0, 0, 0, (void *)entry);
 
     hv_sptm_detached_panic(NULL, 0xff, 0);
@@ -2224,6 +2472,8 @@ void hv_sptm_detached_panic(struct exc_info *ctx, u32 reason, u32 type)
     msr(CNTP_CTL_EL02, 0);
     msr(CNTV_CTL_EL02, 0);
     msr(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, 0);
+    sptm_trace_active = false;
+    sptm_trace_stop_armed = false;
     sysop("isb");
 
     /* Park secondary CPUs before touching SPMI/SAPT/USB */
@@ -2239,6 +2489,8 @@ void hv_sptm_detached_panic(struct exc_info *ctx, u32 reason, u32 type)
         }
         udelay(500);
     }
+
+    sptm_trace_flush_to_mbox();
 
     u64 *exc = (u64 *)(SPTM_WAKE_MAILBOX + 0x180ULL);
     exc[0] = 0x45584344554d5021ULL; /* "EXCDUMP!" */
@@ -2258,10 +2510,13 @@ void hv_sptm_detached_panic(struct exc_info *ctx, u32 reason, u32 type)
     }
 
     write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_MAGIC, 0x57414b455f485621ULL); /* "WAKE_HV!" */
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_CURRENTEL, mrs(CurrentEL));
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_CNTPCT, mrs(CNTPCT_EL0));
     write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WARM_WAKE, 1ULL);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_MPIDR, mrs(MPIDR_EL1));
     sptm_disarm_wdt();
 
-    /* Tear down GL2/HV while keeping EL2 MMU & heap live */
+    /* Tear down GL2/HV while keeping EL2 MMU, SPRR, & heap live */
     if (in_gl12()) {
         sptm_teardown_gl2_cb();
         hv_leave_gl2();
@@ -2278,6 +2533,7 @@ void hv_sptm_detached_panic(struct exc_info *ctx, u32 reason, u32 type)
     sptm_detached = false;
     sapt_disable();
     wdt_disable();
+    sptm_disarm_wdt();
 
     /* Reset guest USB-DRD, wake HPMs to S0, and drop into USB proxy for debugging */
     usb_iodev_shutdown_unused();

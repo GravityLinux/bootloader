@@ -669,6 +669,9 @@ class GravitonProxy(Reloadable):
     P_HV_SPTM_SEED_CTRR = 0xc12
     P_HV_SPTM_STATS = 0xc13
     P_HV_SPTM_SETUP_DETACHED = 0xc14
+    P_HV_SPTM_GET_MAILBOX = 0xc15
+    P_HV_SPTM_TRACE_SETUP = 0xc16
+    P_HV_SPTM_TRACE_ADD_RANGE = 0xc17
 
     P_FB_INIT = 0xd00
     P_FB_SHUTDOWN = 0xd01
@@ -1170,6 +1173,15 @@ class GravitonProxy(Reloadable):
             self.P_HV_SPTM_SETUP_DETACHED,
             ctrr_a_lo, ctrr_a_hi, ctrr_c_lo, ctrr_c_hi, default_rvbar, flags,
         )
+    def hv_sptm_get_mailbox(self):
+        return self.request(self.P_HV_SPTM_GET_MAILBOX)
+    def hv_sptm_trace_setup(self, buf_pa, cap, drop_after_secs=0, flags=0, smc_mbox_send1=0, smc_shmem_pa=0):
+        return self.request(
+            self.P_HV_SPTM_TRACE_SETUP,
+            buf_pa, cap, drop_after_secs, flags, smc_mbox_send1, smc_shmem_pa,
+        )
+    def hv_sptm_trace_add_range(self, ipa, size, flags=0):
+        return self.request(self.P_HV_SPTM_TRACE_ADD_RANGE, ipa, size, flags)
     def fb_init(self):
         return self.request(self.P_FB_INIT)
     def fb_shutdown(self, restore_logo=True):

@@ -38,6 +38,9 @@ struct spmi_regs {
     u32 status_rx_count_mask;
     u32 status_tx_empty_mask;
     u32 status_tx_count_mask;
+
+    size_t irq_en_offset;
+    size_t irq_clr_offset;
 };
 
 static const struct spmi_regs regs_gen1 = {
@@ -80,6 +83,9 @@ static const struct spmi_regs regs_gen4 = {
     .status_rx_count_mask = GENMASK(23, 16),
     .status_tx_empty_mask = BIT(14),
     .status_tx_count_mask = GENMASK(7, 0),
+
+    .irq_en_offset = 0x420,
+    .irq_clr_offset = 0x620,
 };
 
 struct spmi_dev {
@@ -153,10 +159,19 @@ static int raw_command(spmi_dev_t *dev, u8 addr, u8 opc, u16 extra, const u8 *da
         return -SPMI_ERR_INVALID_PARAM;
     }
 
+    u32 saved_irq_en = 0;
+    if (dev->regs->irq_en_offset) {
+        saved_irq_en = read32(dev->base + dev->regs->irq_en_offset);
+        write32(dev->base + dev->regs->irq_en_offset, saved_irq_en & ~1U);
+    }
+
+    int ret = 0;
+
     // ensure FIFOs are in the correct state
     if (!(read32(dev->base + dev->regs->status_offset) & dev->regs->status_tx_empty_mask)) {
         printf("spmi: TX FIFO has unsent commands\n");
-        return -SPMI_ERR_UNKNOWN;
+        ret = -SPMI_ERR_UNKNOWN;
+        goto out;
     }
 
     while (!(read32(dev->base + dev->regs->status_offset) & dev->regs->status_rx_empty_mask))
@@ -176,31 +191,45 @@ static int raw_command(spmi_dev_t *dev, u8 addr, u8 opc, u16 extra, const u8 *da
     }
 
     // read response
-    if (wait_rx_fifo(dev) < 0)
-        return -SPMI_ERR_UNKNOWN;
+    if (wait_rx_fifo(dev) < 0) {
+        ret = -SPMI_ERR_UNKNOWN;
+        goto out;
+    }
     u32 reply = read32(dev->base + dev->regs->reply_offset);
 
     if (FIELD_GET(dev->regs->reply_opcode_mask, reply) != opc ||
         FIELD_GET(dev->regs->reply_addr_mask, reply) != addr) {
         printf("spmi: Unexpected SPMI response 0x%x, leftover RX data?\n", reply);
-        return -SPMI_ERR_UNKNOWN;
+        ret = -SPMI_ERR_UNKNOWN;
+        goto out;
     }
 
     for (size_t i = 0; i < len_out;) {
         if (read32(dev->base + dev->regs->status_offset) & dev->regs->status_rx_empty_mask) {
             printf("spmi: Reply was shorter than expected\n");
-            return -SPMI_ERR_UNKNOWN;
+            ret = -SPMI_ERR_UNKNOWN;
+            goto out;
         }
         u32 data = read32(dev->base + dev->regs->reply_offset);
         for (size_t j = 0; (j < 4) && (i < len_out);)
             data_out[i++] = data >> (j++ * 8);
     }
 
-    if (FIELD_GET(dev->regs->reply_frame_parity_mask, reply) != MASK(len_out))
-        return -SPMI_ERR_BUS_IO;
-    if (!len_out && !(reply & dev->regs->reply_ack_mask))
-        return -SPMI_ERR_BUS_IO;
-    return 0;
+    if (FIELD_GET(dev->regs->reply_frame_parity_mask, reply) != MASK(len_out)) {
+        ret = -SPMI_ERR_BUS_IO;
+        goto out;
+    }
+    if (!len_out && !(reply & dev->regs->reply_ack_mask)) {
+        ret = -SPMI_ERR_BUS_IO;
+        goto out;
+    }
+
+out:
+    if (dev->regs->irq_clr_offset)
+        write32(dev->base + dev->regs->irq_clr_offset, 0xffffffffU);
+    if (dev->regs->irq_en_offset)
+        write32(dev->base + dev->regs->irq_en_offset, saved_irq_en);
+    return ret;
 }
 
 int spmi_send_reset(spmi_dev_t *dev, u8 addr)

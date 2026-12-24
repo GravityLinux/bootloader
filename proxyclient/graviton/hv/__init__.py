@@ -125,9 +125,17 @@ class HV(Reloadable):
         self.sptm_mode = False
         self.trace_domains = False
         self.detached = False
-        self.drop_on_wake = False
+        self.drop_on_wake = 0
+        self.resume_trace_secs = 6
+        self.s2r_trace_ranges = []
+        self.s2r_trace_buf_mb = 16
+        self.s2r_trace_on_wake = False
+        self.s2r_trace_smc = False
         self.wake_mailbox = None
         self.guest_rvbars = {}
+
+    def add_s2r_trace_range(self, ipa, size, write_only=False):
+        self.s2r_trace_ranges.append((ipa, size, bool(write_only)))
 
     def _reloadme(self):
         super()._reloadme()

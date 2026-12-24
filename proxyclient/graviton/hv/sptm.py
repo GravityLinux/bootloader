@@ -730,20 +730,21 @@ def setup_detached_sptm(hv):
     ctrr_c_lo = (c_start - dram_base) >> 14
     ctrr_c_hi = (c_end - dram_base) >> 14
 
-    flags = 1 if hv.drop_on_wake else 0
+    drop_n = int(hv.drop_on_wake) if hv.drop_on_wake else 0
+    flags = drop_n & 0xff
     mbox = hv.p.hv_sptm_setup_detached(
         ctrr_a_lo, ctrr_a_hi, ctrr_c_lo, ctrr_c_hi, hv.entry & ~0xfff, flags
     )
     hv.wake_mailbox = mbox
-    print(f"[sptm] Detached S2R hooks installed (mailbox=0x{mbox:x}, drop_on_wake={hv.drop_on_wake})")
+    print(f"[sptm] Detached S2R hooks installed (mailbox=0x{mbox:x}, drop_on_wake={drop_n})")
 
-    if hv.drop_on_wake and mbox:
+    if drop_n > 0 and mbox:
         # Stage ADT PMGR PS register addresses at mailbox + 0xA000 for pre-WFI snapshots
         try:
             pmgr = hv.adt["/arm-io/pmgr"]
             addrs = []
             for dev in pmgr.devices:
-                if getattr(dev, "flags", 0) & 0x10:  # no_ps
+                if getattr(dev.flags, "no_ps", False):
                     continue
                 addr = hv.adt.pmgr_dev_get_addr(dev)
                 if addr and addr not in addrs:
@@ -754,6 +755,38 @@ def setup_detached_sptm(hv):
             print(f"[sptm] Staged {len(addrs)} PMGR PS registers for pre-WFI snapshot")
         except Exception as exc:
             print(f"[sptm] Warning: failed to stage PMGR snapshot list: {exc}")
+
+    # Optional EL2 MMIO ring-buffer tracer
+    trace_ranges = list(hv.s2r_trace_ranges)
+    smc_mbox_send1 = 0
+    smc_shmem_pa = 0
+    if hv.s2r_trace_smc:
+        try:
+            smc = hv.adt["/arm-io/smc"]
+            asc_base, asc_size = smc.get_reg(0)
+            mbox_base = asc_base + (0x8000 if asc_size >= 0xc000 else 0)
+            smc_mbox_send1 = mbox_base + 0x800
+            trace_ranges.append((mbox_base, 0x4000, True))
+            print(f"[sptm] SMC S2R tracing: mailbox=0x{mbox_base:x}, doorbell=0x{smc_mbox_send1:x}")
+        except Exception as exc:
+            print(f"[sptm] Warning: failed to resolve /arm-io/smc for tracing: {exc}")
+
+    if trace_ranges:
+        buf_mb = max(1, min(int(hv.s2r_trace_buf_mb), 64))
+        buf_bytes = buf_mb * 1024 * 1024
+        cap = buf_bytes // 32
+        buf_pa = hv.u.memalign(0x4000, buf_bytes)
+        tflags = 1 if hv.s2r_trace_on_wake else 0
+        stop_secs = int(hv.resume_trace_secs) if drop_n >= 2 else 0
+        hv.p.hv_sptm_trace_setup(
+            buf_pa, cap, stop_secs, tflags, smc_mbox_send1, smc_shmem_pa
+        )
+        for ipa, size, write_only in trace_ranges:
+            hv.p.hv_sptm_trace_add_range(ipa, size, 1 if write_only else 0)
+        print(f"[sptm] S2R EL2 tracer armed: buf=0x{buf_pa:x} ({cap} events, "
+              f"{len(trace_ranges)} ranges, on_wake_only={hv.s2r_trace_on_wake}, "
+              f"resume_stop={stop_secs}s)")
+        print("[sptm] After wake-drop, run: python3 proxyclient/tools/dump_s2r_trace.py")
 
     return mbox
 

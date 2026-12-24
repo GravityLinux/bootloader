@@ -502,6 +502,15 @@ static void hv_exc_exit(struct exc_info *ctx)
 
 void hv_exc_sync(struct exc_info *ctx, u64 *aspsr)
 {
+    if (hv_sptm_should_park_secondary() && smp_id() != boot_cpu_idx) {
+        msr(DAIF, 7ULL << 6);
+        msr(CNTP_CTL_EL0, 0);
+        msr(CNTV_CTL_EL0, 0);
+        __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+        while (1)
+            sysop("wfe");
+    }
+
     hv_wdt_breadcrumb('S');
     hv_get_context(ctx);
 
@@ -616,18 +625,26 @@ void hv_exc_fiq(struct exc_info *ctx)
     hv_maybe_exit();
 
     if (mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
-        msr(CNTP_CTL_EL0, CNTx_CTL_ISTATUS | CNTx_CTL_IMASK | CNTx_CTL_ENABLE);
-        tick = true;
+        if (hv_sptm_detached()) {
+            msr(CNTP_CTL_EL0, 0);
+            hv_sptm_on_detached_timer();
+            tick = false;
+        } else {
+            msr(CNTP_CTL_EL0, CNTx_CTL_ISTATUS | CNTx_CTL_IMASK | CNTx_CTL_ENABLE);
+            tick = true;
+        }
     }
 
     int interruptible_cpu = hv_pinned_cpu;
     if (interruptible_cpu == -1)
         interruptible_cpu = boot_cpu_idx;
 
-    if (smp_id() != interruptible_cpu && !(mrs(ISR_EL1) & 0x40) && hv_want_cpu == -1) {
-        // Non-interruptible CPU and it was just a timer tick (or spurious), so just update FIQs
+    if ((hv_sptm_detached() || smp_id() != interruptible_cpu) && !(mrs(ISR_EL1) & 0x40) &&
+        hv_want_cpu == -1) {
+        // Non-interruptible CPU (or detached timer stop) and it was just a timer tick (or spurious)
         hv_update_fiq();
-        hv_arm_tick(true);
+        if (!hv_sptm_detached())
+            hv_arm_tick(true);
         return;
     }
 

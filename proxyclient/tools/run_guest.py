@@ -44,9 +44,24 @@ parser.add_argument('--trace-domains', action='store_true',
 parser.add_argument('--detached', action='store_true',
                     help='Run M4+ SPTM guest detached (relinquish USB proxy and handle '
                          'S2R suspend/resume autonomously in EL2).')
-parser.add_argument('--s2r-drop-on-wake', action='store_true',
-                    help='With --detached, capture a pre-WFI PMGR/sysreg snapshot and drop '
-                         'back to the Graviton USB proxy on S2R wake.')
+parser.add_argument('--s2r-drop-on-wake', nargs='?', const=1, default=0, type=int, metavar='N',
+                    help='With --detached, drop cleanly back to the Graviton USB proxy on '
+                         'S2R wake #N with DRAM intact (default N=1: capture pre-WFI snapshot '
+                         'and suspend trace; N=2: resume macOS on wake #1, record resume '
+                         'trace, and drop to proxy on wake #2).')
+parser.add_argument('--s2r-resume-trace-secs', type=int, default=6, metavar='SECS',
+                    help='With --s2r-drop-on-wake 2, stop recording resume MMIO events SECS '
+                         'seconds after Wake #1 while keeping macOS alive (default: 6; 0=until wake #2).')
+parser.add_argument('--s2r-trace-range', action='append', default=[],
+                    metavar='SPEC',
+                    help='Trace MMIO accesses in EL2 across S2R. SPEC is either '
+                         'BASE:SIZE[:rw|:w] (hex) or adt:/node/path[:reg_idx][:rw|:w].')
+parser.add_argument('--s2r-trace-buf-mb', type=int, default=16, metavar='MB',
+                    help='Size of the EL2 S2R MMIO trace ring buffer in MiB (default: 16).')
+parser.add_argument('--s2r-trace-on-wake', action='store_true',
+                    help='Only start recording MMIO trace events on Wake #1 (skip cold boot/suspend).')
+parser.add_argument('--s2r-trace-smc', action='store_true',
+                    help='Auto-trace /arm-io/smc doorbell writes and shared-memory headers across S2R.')
 parser.add_argument('-v', '--volume', type=volumespec, action='append',
                     help='Attach a 9P virtio device for file export to the guest. The argument is a host path to the '
                          'exported tree, joined by colon (\':\') with a tag under which the tree will be advertised '
@@ -62,8 +77,15 @@ if any((args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_cat
         (args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)):
     parser.error("--exclave-bundle, --exclave-trustcache and --exclave-integrity-catalog must be used together")
 
-if args.s2r_drop_on_wake and not args.detached:
+if (args.s2r_drop_on_wake > 0 or args.s2r_trace_range or
+        args.s2r_trace_on_wake or args.s2r_trace_smc) and not args.detached:
     args.detached = True
+
+if args.s2r_drop_on_wake < 0 or args.s2r_drop_on_wake > 255:
+    parser.error("--s2r-drop-on-wake must be between 0 and 255")
+
+if args.s2r_resume_trace_secs < 0:
+    parser.error("--s2r-resume-trace-secs must be >= 0")
 
 if args.detached and args.raw:
     parser.error("--detached requires Mach-O SPTM mode (not --raw)")
@@ -98,8 +120,39 @@ hv.hook_exceptions = args.hook_exceptions
 hv.trace_domains = args.trace_domains
 hv.detached = args.detached
 hv.drop_on_wake = args.s2r_drop_on_wake
+hv.resume_trace_secs = args.s2r_resume_trace_secs
+hv.s2r_trace_buf_mb = args.s2r_trace_buf_mb
+hv.s2r_trace_on_wake = args.s2r_trace_on_wake
+hv.s2r_trace_smc = args.s2r_trace_smc
 
 hv.init()
+
+for spec in args.s2r_trace_range:
+    parts = spec.split(":")
+    mode = "rw"
+    if parts[-1].lower() in ("rw", "w", "wo"):
+        mode = parts.pop().lower()
+    write_only = mode in ("w", "wo")
+    if parts[0] == "adt":
+        if len(parts) < 2 or len(parts) > 3:
+            parser.error(f"Invalid --s2r-trace-range ADT spec: {spec}")
+        node_path = parts[1]
+        reg_idx = int(parts[2], 0) if len(parts) == 3 else None
+        node = hv.adt[node_path]
+        if reg_idx is not None:
+            base, size = node.get_reg(reg_idx)
+            hv.add_s2r_trace_range(base, size, write_only=write_only)
+        else:
+            for idx in range(len(node.reg)):
+                base, size = node.get_reg(idx)
+                if size:
+                    hv.add_s2r_trace_range(base, size, write_only=write_only)
+    else:
+        if len(parts) != 2:
+            parser.error(f"Invalid --s2r-trace-range spec (expected BASE:SIZE[:rw|:w]): {spec}")
+        base = int(parts[0], 0)
+        size = int(parts[1], 0)
+        hv.add_s2r_trace_range(base, size, write_only=write_only)
 
 if args.cpus:
     avail = [i.name for i in hv.adt["/cpus"]]
