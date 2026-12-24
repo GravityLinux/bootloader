@@ -194,9 +194,15 @@ static bool probe_macho_unlocked(void)
 {
     /*
      * init_cpu() runs before exception_initialize(), so install the vector
-     * table before performing a guarded read of SPRR_CONFIG_EL1.
-     * active_cpu_features has m4_locked_sysregs = true and macho_unlocked = false,
-     * so exc_sync() will not write L2C_ERR_STS if the read traps.
+     * table before probing Apple sysreg access. active_cpu_features has
+     * m4_locked_sysregs = true and macho_unlocked = false, so exc_sync()
+     * will not write L2C_ERR_STS if a probe traps.
+     *
+     * Reading SPRR_CONFIG_EL1 does not trap on legacy --raw M4 boots,
+     * whereas writes to AGTCNTRDIR_EL1 and L2C_ERR_STS trap with
+     * ESR=0x2000000. Probe the actual sysregs unlocked by nosptm Mach-O
+     * mode (L2C_ERR_STS is W1C so writing 0 is a no-op; AGTCNTRDIR = 0
+     * matches the initialization below).
      */
     if (in_el3())
         msr(VBAR_EL3, _vectors_start);
@@ -206,6 +212,16 @@ static bool probe_macho_unlocked(void)
 
     exc_count = 0;
     exc_guard = GUARD_SKIP | GUARD_SILENT;
+    msr(SYS_IMP_APL_AGTCNTRDIR_EL1, 0);
+    sysop("isb");
+    if (in_el2()) {
+        msr(SYS_IMP_APL_AGTCNTRDIR_EL12, 0);
+        sysop("isb");
+        (void)mrs(SYS_IMP_APL_CTXR_D_CTL_EL2);
+        sysop("isb");
+    }
+    msr(SYS_IMP_APL_L2C_ERR_STS, 0);
+    sysop("isb");
     (void)mrs(SYS_IMP_APL_SPRR_CONFIG_EL1);
     sysop("isb");
     exc_guard = GUARD_OFF;
