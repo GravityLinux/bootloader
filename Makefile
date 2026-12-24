@@ -171,6 +171,7 @@ OBJECTS := \
 	proxy.o \
 	ringbuffer.o \
 	rtkit.o \
+	s2r.o \
 	sapt.o \
 	sart.o \
 	sep.o \
