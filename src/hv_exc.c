@@ -5,6 +5,7 @@
 #include "cpu_regs.h"
 #include "exception.h"
 #include "hv_sptm.h"
+#include "psci.h"
 #include "smp.h"
 #include "soc.h"
 #include "string.h"
@@ -505,6 +506,7 @@ void hv_exc_sync(struct exc_info *ctx, u64 *aspsr)
     }
 
     bool handled = false;
+    bool advance = true;
     u32 ec = FIELD_GET(ESR_EC, ctx->esr);
 
     switch (ec) {
@@ -550,11 +552,18 @@ void hv_exc_sync(struct exc_info *ctx, u64 *aspsr)
                     break;
             }
             break;
+        case ESR_EC_HVC:
+            hv_wdt_breadcrumb('H');
+            if ((FIELD_GET(ESR_ISS, ctx->esr) & 0xffff) == 0)
+                handled = psci_handle_hvc(ctx);
+            advance = false;
+            break;
     }
 
     if (handled) {
         hv_wdt_breadcrumb('+');
-        ctx->elr += 4;
+        if (advance)
+            ctx->elr += 4;
     } else {
         hv_wdt_breadcrumb('-');
         // VM code can forward a nested SError exception here

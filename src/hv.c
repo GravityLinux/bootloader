@@ -8,6 +8,8 @@
 #include "hv_sptm.h"
 #include "memory.h"
 #include "pcie.h"
+#include "psci.h"
+#include "s2r.h"
 #include "smp.h"
 #include "string.h"
 #include "usb.h"
@@ -150,6 +152,8 @@ void hv_start(void *entry, u64 regs[4])
         return;
     }
 
+    if (s2r_supported())
+        psci_init();
     // Give the guest this core's identity instead of stale firmware state.
     msr(VMPIDR_EL2, mrs(MPIDR_EL1));
 

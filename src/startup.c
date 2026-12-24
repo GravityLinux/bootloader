@@ -4,8 +4,10 @@
 #include "adt.h"
 #include "chickens.h"
 #include "dockchannel_uart.h"
+#include "efi_psci.h"
 #include "exception.h"
 #include "firmware.h"
+#include "psci.h"
 #include "smp.h"
 #include "string.h"
 #include "types.h"
@@ -237,15 +239,21 @@ void _start_c(void *boot_args, void *base)
 /* Secondary SMP core boot */
 void _cpu_reset_c(void *stack)
 {
-    if (!is_boot_cpu())
-        uart_puts("RVBAR entry on secondary CPU");
-    else
-        uart_puts("RVBAR entry on primary CPU");
+    if (psci_is_s2r_armed() && is_boot_cpu())
+        psci_warm_resume_primary();
 
-    printf("\n  Stack base: %p\n", stack);
-    printf("  MPIDR: 0x%lx\n", mrs(MPIDR_EL1));
+    if (!efi_psci_is_active()) {
+        if (!is_boot_cpu())
+            uart_puts("RVBAR entry on secondary CPU");
+        else
+            uart_puts("RVBAR entry on primary CPU");
+
+        printf("\n  Stack base: %p\n", stack);
+        printf("  MPIDR: 0x%lx\n", mrs(MPIDR_EL1));
+    }
     init_cpu();
-    printf("  Running in EL%lu\n\n", mrs(CurrentEL) >> 2);
+    if (!efi_psci_is_active())
+        printf("  Running in EL%lu\n\n", mrs(CurrentEL) >> 2);
 
     exception_initialize();
 
