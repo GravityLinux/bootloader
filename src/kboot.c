@@ -3217,7 +3217,7 @@ bool kboot_ctxr_d_range(u64 *start, u64 *end)
     u64 page_size = get_page_size();
     u64 lo = ALIGN_DOWN(mrs(SYS_IMP_APL_CTXR_D_LOWER_EL2), page_size);
     u64 hi = ALIGN_UP(mrs(SYS_IMP_APL_CTXR_D_UPPER_EL2) + SZ_4K, page_size);
-    if (hi <= lo)
+    if (hi <= lo || (u64)_base < lo || (u64)_end > hi)
         return false;
 
     if (start)
