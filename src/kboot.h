@@ -20,6 +20,8 @@ struct kernel_header {
     u32 res5;        /* reserved (used for PE COFF offset) */
 };
 
+bool kboot_ctxr_d_range(u64 *start, u64 *end);
+void kboot_set_kernel_range(u64 start, u64 size);
 void kboot_set_initrd(void *start, size_t size);
 int kboot_set_chosen(const char *name, const char *value);
 int kboot_set_uboot(const char *name, const char *value);
