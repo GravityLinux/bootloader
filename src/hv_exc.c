@@ -33,6 +33,11 @@ struct hv_pcpu_data {
 
 struct hv_pcpu_data pcpu[MAX_CPUS];
 
+void hv_exc_reset_pcpu(void)
+{
+    memset(pcpu, 0, sizeof(pcpu));
+}
+
 /* Track EL2/proxy time hidden from the guest. */
 static u64 stolen_time = 0;
 
@@ -133,6 +138,9 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
 
 void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type, void *extra)
 {
+    if (hv_sptm_detached())
+        hv_sptm_detached_panic(ctx, reason, type);
+
     /*
      * Wait while another CPU is pinned or being switched to.
      * If a CPU switch is requested, handle it before actually handling the
@@ -364,10 +372,20 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             if (is_read) {
                 regs[rt] = mrs(SYS_IMP_APL_CYC_OVRD);
             } else {
-                if (regs[rt] & (CYC_OVRD_DISABLE_WFI_RET | CYC_OVRD_FIQ_MODE_MASK))
+                if (!hv_sptm_active() &&
+                    (regs[rt] & (CYC_OVRD_DISABLE_WFI_RET | CYC_OVRD_FIQ_MODE_MASK)))
                     return false;
                 msr(SYS_IMP_APL_CYC_OVRD, regs[rt]);
             }
+            return true;
+        /* M4+/M5 deep-WFI core power-down control (passed through in SPTM mode) */
+        case SYSREG_ISS(sys_reg(3, 5, 15, 1, 6)):
+            if (!hv_sptm_active())
+                return false;
+            if (is_read)
+                regs[rt] = mrs(s3_5_c15_c1_6);
+            else
+                msr(s3_5_c15_c1_6, regs[rt]);
             return true;
             /* clang-format off */
         /* IPI handling */
@@ -484,6 +502,15 @@ static void hv_exc_exit(struct exc_info *ctx)
 
 void hv_exc_sync(struct exc_info *ctx, u64 *aspsr)
 {
+    if (hv_sptm_should_park_secondary() && smp_id() != boot_cpu_idx) {
+        msr(DAIF, 7ULL << 6);
+        msr(CNTP_CTL_EL0, 0);
+        msr(CNTV_CTL_EL0, 0);
+        __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+        while (1)
+            sysop("wfe");
+    }
+
     hv_wdt_breadcrumb('S');
     hv_get_context(ctx);
 
@@ -565,6 +592,15 @@ void hv_exc_sync(struct exc_info *ctx, u64 *aspsr)
 
 void hv_exc_irq(struct exc_info *ctx)
 {
+    if (hv_sptm_should_park_secondary() && smp_id() != boot_cpu_idx) {
+        msr(DAIF, 7ULL << 6);
+        msr(CNTP_CTL_EL0, 0);
+        msr(CNTV_CTL_EL0, 0);
+        __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+        while (1)
+            sysop("wfe");
+    }
+
     hv_wdt_breadcrumb('I');
     hv_get_context(ctx);
     hv_exc_entry();
@@ -577,21 +613,38 @@ void hv_exc_fiq(struct exc_info *ctx)
 {
     bool tick = false;
 
+    if (hv_sptm_should_park_secondary() && smp_id() != boot_cpu_idx) {
+        msr(DAIF, 7ULL << 6);
+        msr(CNTP_CTL_EL0, 0);
+        msr(CNTV_CTL_EL0, 0);
+        __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+        while (1)
+            sysop("wfe");
+    }
+
     hv_maybe_exit();
 
     if (mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
-        msr(CNTP_CTL_EL0, CNTx_CTL_ISTATUS | CNTx_CTL_IMASK | CNTx_CTL_ENABLE);
-        tick = true;
+        if (hv_sptm_detached()) {
+            msr(CNTP_CTL_EL0, 0);
+            hv_sptm_on_detached_timer();
+            tick = false;
+        } else {
+            msr(CNTP_CTL_EL0, CNTx_CTL_ISTATUS | CNTx_CTL_IMASK | CNTx_CTL_ENABLE);
+            tick = true;
+        }
     }
 
     int interruptible_cpu = hv_pinned_cpu;
     if (interruptible_cpu == -1)
         interruptible_cpu = boot_cpu_idx;
 
-    if (smp_id() != interruptible_cpu && !(mrs(ISR_EL1) & 0x40) && hv_want_cpu == -1) {
-        // Non-interruptible CPU and it was just a timer tick (or spurious), so just update FIQs
+    if ((hv_sptm_detached() || smp_id() != interruptible_cpu) && !(mrs(ISR_EL1) & 0x40) &&
+        hv_want_cpu == -1) {
+        // Non-interruptible CPU (or detached timer stop) and it was just a timer tick (or spurious)
         hv_update_fiq();
-        hv_arm_tick(true);
+        if (!hv_sptm_detached())
+            hv_arm_tick(true);
         return;
     }
 
@@ -602,7 +655,7 @@ void hv_exc_fiq(struct exc_info *ctx)
 
     // Only poll for HV events in the interruptible CPU
     if (tick) {
-        if (smp_id() == interruptible_cpu) {
+        if (!hv_sptm_detached() && smp_id() == interruptible_cpu) {
             hv_tick(ctx);
             hv_arm_tick(false);
         } else {

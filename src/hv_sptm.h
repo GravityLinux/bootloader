@@ -82,6 +82,7 @@ struct hv_sptm_gl_bank {
     u64 far_gl1;
     u64 afsr1_gl1;
     u64 sp_gl1;
+    u64 tpidr_gl1;
 };
 
 /* Virtual CTRR / AMCC RO region shadows (used when iBoot pre-locks hardware CTRR) */
@@ -176,6 +177,76 @@ void hv_sptm_exc_genter(struct exc_info *ctx, u64 *aspsr_gl2);
 /* CTRR shadow seeding & diagnostics */
 void hv_sptm_seed_ctrr(u64 op1, u64 crm, u64 op2, u64 val);
 void hv_sptm_dump_stats(int cpu);
+
+/* Detached S2R mode (proxy-free macOS guest suspend/resume) */
+#define HV_SPTM_WAKE_MAILBOX_SIZE 0x10000
+extern u8 sptm_wake_buf[HV_SPTM_WAKE_MAILBOX_SIZE];
+#define SPTM_WAKE_MAILBOX ((u64)sptm_wake_buf)
+
+#define SPTM_MBOX_MAGIC        0x00 /* "WAKE_HV!" on proxy drop */
+#define SPTM_MBOX_CURRENTEL    0x08
+#define SPTM_MBOX_CNTPCT       0x10
+#define SPTM_MBOX_BOOTARGS     0x18 /* saved boot_args_addr */
+#define SPTM_MBOX_WARM_WAKE       0x20 /* 1 = warm-wake proxy drop active */
+#define SPTM_MBOX_DROP_ON_WAKE    0x28 /* >0: drop to USB proxy on wake #N (1=wake#1, 2=wake#2) */
+#define SPTM_MBOX_DUMP_MAGIC      0x30 /* "S2RDUMP!" if pre-WFI snapshot taken */
+#define SPTM_MBOX_DUMP_CNTPCT     0x38
+#define SPTM_MBOX_DUMP_COUNT      0x40
+#define SPTM_MBOX_MPIDR           0x48
+#define SPTM_MBOX_WAKE_COUNT      0x50 /* cumulative S2R resume count */
+#define SPTM_MBOX_TRACE_STOP_SECS 0x58 /* >0: auto-stop recording N secs after Wake #1 */
+#define SPTM_MBOX_TRACE_MAGIC     0x60 /* "S2RTRC!\0" when ring buffer active */
+#define SPTM_MBOX_TRACE_BUF       0x68 /* PA of struct hv_sptm_trace_evt ring buffer */
+#define SPTM_MBOX_TRACE_CAP       0x70 /* ring buffer capacity (entries) */
+#define SPTM_MBOX_TRACE_COUNT     0x78 /* total events recorded (monotonic) */
+#define SPTM_MBOX_TRACE_PHASE     0x80 /* current phase (0=boot/suspend, 1+=wake #N) */
+#define SPTM_MBOX_TRACE_WAKE_T    0x88 /* CNTPCT_EL0 at Wake #1 */
+#define SPTM_MBOX_TRACE_FREQ      0x90 /* CNTFRQ_EL0 */
+#define SPTM_MBOX_TRACE_FLAGS     0x98 /* HV_SPTM_TRACE_* setup flags */
+
+#define SPTM_TRACE_MAGIC_VAL 0x0021435254523253ULL /* "S2RTRC!\0" */
+
+/* Synthetic marker IPAs emitted into the trace ring buffer */
+#define SPTM_TRACE_IPA_COMMIT     0xdead0001ULL /* AON_PST_COMMIT bit 0 write */
+#define SPTM_TRACE_IPA_WAKE       0xdead0002ULL /* Primary CPU warm-wake entry */
+#define SPTM_TRACE_IPA_TRACE_STOP 0xdead0003ULL /* Resume trace window elapsed */
+
+#define HV_SPTM_DETACHED_DROP_MASK 0xffULL /* drop_on_wake target N (0=never, 1=wake#1, 2=wake#2) */
+
+/* Flags for hv_sptm_trace_setup() */
+#define HV_SPTM_TRACE_ON_WAKE_ONLY BIT(0) /* start recording only on Wake #1 */
+
+/* Flags for hv_sptm_trace_add_range() */
+#define HV_SPTM_TRACE_WRITE_ONLY BIT(0) /* pass reads through without logging */
+
+/* Bitfields inside struct hv_sptm_trace_evt.flags */
+#define HV_SPTM_EVT_WRITE       BIT(0)
+#define HV_SPTM_EVT_WIDTH_SHIFT 1  /* 3 bits (0=1B, 1=2B, 2=4B, 3=8B) */
+#define HV_SPTM_EVT_CPU_SHIFT   4  /* 8 bits */
+#define HV_SPTM_EVT_PHASE_SHIFT 12 /* 12 bits (0=boot/suspend, 1+=resume #N) */
+#define HV_SPTM_EVT_KIND_SHIFT  24 /* 4 bits (0=MMIO, 1=SMC shmem, 2=marker) */
+
+struct hv_sptm_trace_evt {
+    u64 cntpct;
+    u64 ipa;
+    u64 val;
+    u32 flags;
+    u32 pc_lo;
+};
+
+bool hv_sptm_detached(void);
+bool hv_sptm_should_park_secondary(void);
+u64 hv_sptm_get_mailbox(void);
+u64 hv_sptm_setup_detached(u64 ctrr_a_lo, u64 ctrr_a_hi, u64 ctrr_c_lo, u64 ctrr_c_hi,
+                           u64 default_rvbar, u64 flags);
+int hv_sptm_trace_setup(u64 buf_pa, u64 cap, u64 trace_stop_secs, u64 flags, u64 smc_mbox_send1,
+                        u64 smc_shmem_pa);
+int hv_sptm_trace_add_range(u64 ipa, u64 size, u64 flags);
+void hv_sptm_on_detached_timer(void);
+void hv_sptm_prepare_detached_entry(void);
+void hv_sptm_warm_resume_primary(void) __attribute__((noreturn));
+void hv_sptm_detached_panic(struct exc_info *ctx, u32 reason, u32 type) __attribute__((noreturn));
+void hv_sptm_wake_hpms_s0(void);
 
 /* Assembly helpers in hv_asm.S */
 extern char _hv_vectors_start[];
