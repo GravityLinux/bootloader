@@ -314,7 +314,7 @@ static int dapf_reg_index(const char *path)
     return DAPF_REG_UNKNOWN;
 }
 
-int dapf_init_all(void)
+static int dapf_init_filtered(bool skip_aon)
 {
     int ret = 0;
     int count = 0;
@@ -328,8 +328,13 @@ int dapf_init_all(void)
         if (!type || strcmp(type, "dart"))
             continue;
 
+        const char *name = adt_get_name(adt, node);
+        if (skip_aon &&
+            (!strcmp(name, "dart-aop") || !strcmp(name, "dart-mtp") || !strcmp(name, "dart-ave")))
+            continue;
+
         char path[64];
-        snprintf(path, sizeof(path), "/arm-io/%s", adt_get_name(adt, node));
+        snprintf(path, sizeof(path), "/arm-io/%s", name);
 
         int index = dapf_reg_index(path);
         if (index == DAPF_REG_UNKNOWN)
@@ -342,4 +347,14 @@ int dapf_init_all(void)
         count += 1;
     }
     return ret ? ret : count;
+}
+
+int dapf_init_all(void)
+{
+    return dapf_init_filtered(false);
+}
+
+int dapf_init_non_aon(void)
+{
+    return dapf_init_filtered(true);
 }

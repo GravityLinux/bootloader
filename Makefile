@@ -144,6 +144,7 @@ OBJECTS := \
 	devicetree.o \
 	display.o \
 	dockchannel_uart.o \
+	efi_psci.o \
 	exception.o exception_asm.o \
 	fb.o font.o font_retina.o \
 	firmware.o \
@@ -169,8 +170,10 @@ OBJECTS := \
 	pmgr.o \
 	pmu.o \
 	proxy.o \
+	psci.o \
 	ringbuffer.o \
 	rtkit.o \
+	s2r.o \
 	sapt.o \
 	sart.o \
 	sep.o \

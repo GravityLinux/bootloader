@@ -9,6 +9,7 @@
 #include "dapf.h"
 #include "devicetree.h"
 #include "display.h"
+#include "efi_psci.h"
 #include "firmware.h"
 #include "gapf.h"
 #include "iodev.h"
@@ -21,6 +22,7 @@
 #include "memory.h"
 #include "pcie.h"
 #include "pmgr.h"
+#include "s2r.h"
 #include "sep.h"
 #include "sio.h"
 #include "smp.h"
@@ -750,7 +752,8 @@ static int dt_set_cpus(void)
             bail_cleanup("FDT: DT CPU %d MPIDR mismatch: 0x%lx != 0x%lx\n", cpu, dt_mpidr, mpidr);
 
         u64 release_addr = smp_get_release_addr(cpu);
-        if (fdt_setprop_inplace_u64(dt, node, "cpu-release-addr", release_addr))
+        int rel_err = fdt_setprop_inplace_u64(dt, node, "cpu-release-addr", release_addr);
+        if (rel_err && !(s2r_supported() && rel_err == -FDT_ERR_NOTFOUND))
             bail_cleanup("FDT: couldn't set cpu-release-addr property\n");
 
         printf("FDT: CPU %d MPIDR=0x%lx release-addr=0x%lx\n", cpu, mpidr, release_addr);
@@ -3488,6 +3491,11 @@ int kboot_prepare_dt(void *fdt)
         fdt_node_check_compatible(dt, 0, "apple,t6021") == 0 ||
         fdt_node_check_compatible(dt, 0, "apple,t6022") == 0)
         dt_fixup_t6020_compat(dt);
+
+    if (efi_psci_prepare(dt, cur_boot_args.phys_base,
+                         cur_boot_args.phys_base + cur_boot_args.mem_size,
+                         uboot_config[0][0] != NULL))
+        bail("FDT: failed to prepare EFI PSCI runtime tables\n");
 
     /*
      * Set the /memory node late since we might be allocating from the top of memory

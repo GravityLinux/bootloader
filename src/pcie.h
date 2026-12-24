@@ -5,5 +5,6 @@
 
 int pcie_init(void);
 int pcie_shutdown(void);
+void pcie_mark_uninitialized(void);
 
 #endif
