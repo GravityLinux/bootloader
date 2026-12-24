@@ -82,6 +82,7 @@ struct hv_sptm_gl_bank {
     u64 far_gl1;
     u64 afsr1_gl1;
     u64 sp_gl1;
+    u64 tpidr_gl1;
 };
 
 /* Virtual CTRR / AMCC RO region shadows (used when iBoot pre-locks hardware CTRR) */
@@ -176,6 +177,34 @@ void hv_sptm_exc_genter(struct exc_info *ctx, u64 *aspsr_gl2);
 /* CTRR shadow seeding & diagnostics */
 void hv_sptm_seed_ctrr(u64 op1, u64 crm, u64 op2, u64 val);
 void hv_sptm_dump_stats(int cpu);
+
+/* Detached S2R mode (proxy-free macOS guest suspend/resume) */
+#define HV_SPTM_WAKE_MAILBOX_SIZE 0x10000
+extern u8 sptm_wake_buf[HV_SPTM_WAKE_MAILBOX_SIZE];
+#define SPTM_WAKE_MAILBOX ((u64)sptm_wake_buf)
+
+#define SPTM_MBOX_MAGIC        0x00 /* "WAKE_HV!" on proxy drop */
+#define SPTM_MBOX_CURRENTEL    0x08
+#define SPTM_MBOX_CNTPCT       0x10
+#define SPTM_MBOX_BOOTARGS     0x18 /* saved boot_args_addr */
+#define SPTM_MBOX_WARM_WAKE    0x20 /* 1 = warm-wake proxy drop active */
+#define SPTM_MBOX_DROP_ON_WAKE 0x28 /* 1 = drop to USB proxy on next wake */
+#define SPTM_MBOX_DUMP_MAGIC   0x30 /* "S2RDUMP!" if pre-WFI snapshot taken */
+#define SPTM_MBOX_DUMP_CNTPCT  0x38
+#define SPTM_MBOX_DUMP_COUNT   0x40
+#define SPTM_MBOX_MPIDR        0x48
+#define SPTM_MBOX_WAKE_COUNT   0x50 /* cumulative S2R resume count */
+
+#define HV_SPTM_DETACHED_DROP_ON_WAKE BIT(0)
+
+bool hv_sptm_detached(void);
+bool hv_sptm_should_park_secondary(void);
+u64 hv_sptm_setup_detached(u64 ctrr_a_lo, u64 ctrr_a_hi, u64 ctrr_c_lo, u64 ctrr_c_hi,
+                           u64 default_rvbar, u64 flags);
+void hv_sptm_prepare_detached_entry(void);
+void hv_sptm_warm_resume_primary(void) __attribute__((noreturn));
+void hv_sptm_detached_panic(struct exc_info *ctx, u32 reason, u32 type) __attribute__((noreturn));
+void hv_sptm_wake_hpms_s0(void);
 
 /* Assembly helpers in hv_asm.S */
 extern char _hv_vectors_start[];

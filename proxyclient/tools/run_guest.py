@@ -41,6 +41,12 @@ parser.add_argument('--exclave-integrity-catalog', type=pathlib.Path, default=No
                     help='ExclaveOS integrity catalog payload (raw or IM4P/IMG4).')
 parser.add_argument('--trace-domains', action='store_true',
                     help='Log vGL2 <-> vGL1 <-> vEL2 domain transitions on M4+.')
+parser.add_argument('--detached', action='store_true',
+                    help='Run M4+ SPTM guest detached (relinquish USB proxy and handle '
+                         'S2R suspend/resume autonomously in EL2).')
+parser.add_argument('--s2r-drop-on-wake', action='store_true',
+                    help='With --detached, capture a pre-WFI PMGR/sysreg snapshot and drop '
+                         'back to the Graviton USB proxy on S2R wake.')
 parser.add_argument('-v', '--volume', type=volumespec, action='append',
                     help='Attach a 9P virtio device for file export to the guest. The argument is a host path to the '
                          'exported tree, joined by colon (\':\') with a tag under which the tree will be advertised '
@@ -55,6 +61,12 @@ if args.raw and args.sptm is not None:
 if any((args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)) and not all(
         (args.exclave_bundle, args.exclave_trustcache, args.exclave_integrity_catalog)):
     parser.error("--exclave-bundle, --exclave-trustcache and --exclave-integrity-catalog must be used together")
+
+if args.s2r_drop_on_wake and not args.detached:
+    args.detached = True
+
+if args.detached and args.raw:
+    parser.error("--detached requires Mach-O SPTM mode (not --raw)")
 
 from graviton.proxy import *
 from graviton.proxyutils import *
@@ -84,6 +96,8 @@ hv = HV(iface, p, u, verbose=args.verbose)
 
 hv.hook_exceptions = args.hook_exceptions
 hv.trace_domains = args.trace_domains
+hv.detached = args.detached
+hv.drop_on_wake = args.s2r_drop_on_wake
 
 hv.init()
 
@@ -189,6 +203,9 @@ if args.shell:
     run_shell(hv.shell_locals, "Entering hypervisor shell. Type ^D to start the guest.")
 
 hv.start()
+
+if args.detached:
+    sys.exit(0)
 
 run_shell(hv.shell_locals, "Hypervisor exited. Entering shell.")
 

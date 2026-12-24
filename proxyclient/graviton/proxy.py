@@ -668,6 +668,7 @@ class GravitonProxy(Reloadable):
     P_HV_SPTM_INIT = 0xc11
     P_HV_SPTM_SEED_CTRR = 0xc12
     P_HV_SPTM_STATS = 0xc13
+    P_HV_SPTM_SETUP_DETACHED = 0xc14
 
     P_FB_INIT = 0xd00
     P_FB_SHUTDOWN = 0xd01
@@ -1126,8 +1127,8 @@ class GravitonProxy(Reloadable):
         return self.request(self.P_HV_INIT)
     def hv_map(self, from_, to, size, incr):
         return self.request(self.P_HV_MAP, from_, to, size, incr)
-    def hv_start(self, entry, *args):
-        return self.request(self.P_HV_START, entry, *args)
+    def hv_start(self, entry, *args, no_reply=False):
+        return self.request(self.P_HV_START, entry, *args, no_reply=no_reply)
     def hv_translate(self, addr, s1=False, w=False):
         '''Translate virtual address
  stage 1 only if s1, for write if w'''
@@ -1164,6 +1165,11 @@ class GravitonProxy(Reloadable):
         return self.request(self.P_HV_SPTM_SEED_CTRR, op1, crm, op2, val)
     def hv_sptm_stats(self, cpu=0):
         return self.request(self.P_HV_SPTM_STATS, cpu)
+    def hv_sptm_setup_detached(self, ctrr_a_lo, ctrr_a_hi, ctrr_c_lo, ctrr_c_hi, default_rvbar, flags=0):
+        return self.request(
+            self.P_HV_SPTM_SETUP_DETACHED,
+            ctrr_a_lo, ctrr_a_hi, ctrr_c_lo, ctrr_c_hi, default_rvbar, flags,
+        )
     def fb_init(self):
         return self.request(self.P_FB_INIT)
     def fb_shutdown(self, restore_logo=True):

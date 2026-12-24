@@ -14,6 +14,7 @@
 #include "firmware.h"
 #include "gxf.h"
 #include "heapblock.h"
+#include "hv_sptm.h"
 #include "mcc.h"
 #include "memory.h"
 #include "nvme.h"
@@ -143,7 +144,11 @@ void run_actions(void)
 
 void graviton_main(void)
 {
-    printf("\n\nGraviton %s\n", graviton_version);
+    bool warm_wake = (read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WARM_WAKE) == 1ULL);
+    if (warm_wake)
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WARM_WAKE, 0ULL);
+
+    printf("\n\nGraviton %s%s\n", graviton_version, warm_wake ? " [WARM-WAKE]" : "");
     printf("Copyright The Gravity Linux Contributors\n");
     printf("Copyright The Asahi Linux Contributors\n");
     printf("Licensed under the GNU General Public License Version 2\n\n");
@@ -168,6 +173,15 @@ void graviton_main(void)
 #ifndef RELEASE
     pmu_reset_panic_counter();
 #endif
+    if (warm_wake) {
+        hv_sptm_wake_hpms_s0();
+        usb_reset_init();
+        usb_init();
+        usb_iodev_init();
+        printf("WARM-WAKE: Running proxy (DRAM intact, mailbox @ 0x%lx)...\n", SPTM_WAKE_MAILBOX);
+        uartproxy_run(NULL);
+        goto run_next_stage;
+    }
 #ifdef USE_DEBUG_USB
     tps6598x_enable_debugusb();
 #endif
@@ -194,6 +208,7 @@ void graviton_main(void)
 
     run_actions();
 
+run_next_stage:
     if (!next_stage.entry) {
         panic("Nothing to do!\n");
     }
@@ -204,10 +219,12 @@ void graviton_main(void)
     exception_shutdown();
 #ifndef BRINGUP
     usb_iodev_shutdown();
-    display_shutdown(DCP_SLEEP_IF_EXTERNAL);
+    if (!warm_wake) {
+        display_shutdown(DCP_SLEEP_IF_EXTERNAL);
 #ifdef USE_FB
-    fb_shutdown(next_stage.restore_logo);
+        fb_shutdown(next_stage.restore_logo);
 #endif
+    }
     dc_civac_range(&next_stage, sizeof(next_stage));
     mmu_shutdown();
 #endif

@@ -710,3 +710,51 @@ def seed_ctrr_shadows(hv):
         hv.p.hv_sptm_seed_ctrr(15, 11, 4, 0x8000000000000001)  # CTRR_CTL_EL2
         hv.p.hv_sptm_seed_ctrr(15, 11, 5, 0x8000000000000001)  # CTRR_LOCK_EL2
 
+
+def setup_detached_sptm(hv):
+    """Install pure-C EL2 Stage-2 hooks for proxy-free detached S2R execution."""
+    dram_base = hv.ram_base
+    cl4_rx = _mm_bounds(hv, "CL4-rx")
+    sptm_rx = _mm_bounds(hv, "SPTM-rx")
+    txm_ro = _mm_bounds(hv, "TXM-ro")
+    kc_rx = _mm_bounds(hv, "BootKC-rx")
+
+    # Derive CTRR-A / CTRR-C page frame bounds cleanly even when TXM or ExclaveCore is omitted
+    a_start = txm_ro[0] if txm_ro else (kc_rx[0] if kc_rx else (sptm_rx[0] if sptm_rx else dram_base))
+    a_end = (sptm_rx[0] + sptm_rx[1] - 0x4000) if sptm_rx else a_start
+    c_start = cl4_rx[0] if cl4_rx else a_start
+    c_end = a_end
+
+    ctrr_a_lo = (a_start - dram_base) >> 14
+    ctrr_a_hi = (a_end - dram_base) >> 14
+    ctrr_c_lo = (c_start - dram_base) >> 14
+    ctrr_c_hi = (c_end - dram_base) >> 14
+
+    flags = 1 if hv.drop_on_wake else 0
+    mbox = hv.p.hv_sptm_setup_detached(
+        ctrr_a_lo, ctrr_a_hi, ctrr_c_lo, ctrr_c_hi, hv.entry & ~0xfff, flags
+    )
+    hv.wake_mailbox = mbox
+    print(f"[sptm] Detached S2R hooks installed (mailbox=0x{mbox:x}, drop_on_wake={hv.drop_on_wake})")
+
+    if hv.drop_on_wake and mbox:
+        # Stage ADT PMGR PS register addresses at mailbox + 0xA000 for pre-WFI snapshots
+        try:
+            pmgr = hv.adt["/arm-io/pmgr"]
+            addrs = []
+            for dev in pmgr.devices:
+                if getattr(dev, "flags", 0) & 0x10:  # no_ps
+                    continue
+                addr = hv.adt.pmgr_dev_get_addr(dev)
+                if addr and addr not in addrs:
+                    addrs.append(addr)
+            addrs = addrs[:2048]
+            blob = struct.pack("<Q", len(addrs)) + struct.pack(f"<{len(addrs)}Q", *addrs)
+            hv.iface.writemem(mbox + 0xA000, blob)
+            print(f"[sptm] Staged {len(addrs)} PMGR PS registers for pre-WFI snapshot")
+        except Exception as exc:
+            print(f"[sptm] Warning: failed to stage PMGR snapshot list: {exc}")
+
+    return mbox
+
+

@@ -23,20 +23,35 @@
  */
 
 #include "hv_sptm.h"
+#include "adt.h"
 #include "assert.h"
+#include "chickens.h"
 #include "cpu_regs.h"
 #include "exception.h"
 #include "gxf.h"
 #include "hv.h"
+#include "iodev.h"
 #include "malloc.h"
 #include "memory.h"
+#include "sapt.h"
 #include "smp.h"
+#include "spmi.h"
 #include "string.h"
+#include "uart.h"
+#include "uartproxy.h"
+#include "usb.h"
 #include "utils.h"
+#include "wdt.h"
+#include "xnuboot.h"
 
 extern char _base[];
 extern char _end[];
 extern char _vectors_start[];
+extern void *_reset_stack;
+extern u8 _stack_bot[];
+extern u64 boot_args_addr;
+extern void _start(u64 boot_args) __attribute__((noreturn));
+extern void hv_enter_guest(u64 x0, u64 x1, u64 x2, u64 x3, void *entry);
 
 #define _SYSREG_ISS(_1, _2, op0, op1, CRn, CRm, op2)                                               \
     (((op0) << ESR_ISS_MSR_OP0_SHIFT) | ((op1) << ESR_ISS_MSR_OP1_SHIFT) |                         \
@@ -56,6 +71,8 @@ enum hv_sptm_nv_mode {
 };
 
 static bool sptm_enabled;
+static bool sptm_detached;
+static volatile bool sptm_park_secondaries;
 static bool sptm_trace_domains;
 static bool sptm_shadow_ctrr;
 static bool sptm_host_gxf_rw;
@@ -63,9 +80,22 @@ static bool sptm_host_gl2_active;
 static enum hv_sptm_nv_mode sptm_nv_mode;
 static struct hv_sptm_vcpu sptm_vcpus[MAX_CPUS];
 
+/* Kept in .data (non-zero initializer) so warm-wake _start_c() BSS clear preserves it */
+u8 sptm_wake_buf[HV_SPTM_WAKE_MAILBOX_SIZE] ALIGNED(SZ_16K) = {1};
+
 bool hv_sptm_active(void)
 {
     return sptm_enabled;
+}
+
+bool hv_sptm_detached(void)
+{
+    return sptm_enabled && sptm_detached;
+}
+
+bool hv_sptm_should_park_secondary(void)
+{
+    return sptm_park_secondaries;
 }
 
 static inline struct hv_sptm_vcpu *sptm_cur_vcpu(void)
@@ -203,6 +233,7 @@ static void sptm_save_gl1_hw(struct hv_sptm_gl_bank *dst, bool gxf_live)
     dst->far_gl1 = mrs(SYS_IMP_APL_FAR_GL12);
     dst->afsr1_gl1 = mrs(SYS_IMP_APL_AFSR1_GL12);
     dst->sp_gl1 = mrs(SYS_IMP_APL_SP_GL12);
+    dst->tpidr_gl1 = mrs(SYS_IMP_APL_TPIDR_GL1);
 }
 
 static void sptm_restore_gl1_hw(const struct hv_sptm_gl_bank *src, bool gxf_live)
@@ -284,6 +315,7 @@ static void sptm_restore_gl1_hw(const struct hv_sptm_gl_bank *src, bool gxf_live
             msr(SYS_IMP_APL_FAR_GL12, src->far_gl1);
             msr(SYS_IMP_APL_AFSR1_GL12, src->afsr1_gl1);
             msr(SYS_IMP_APL_SP_GL12, src->sp_gl1);
+            msr(SYS_IMP_APL_TPIDR_GL1, src->tpidr_gl1);
         }
     }
 
@@ -517,6 +549,12 @@ void hv_sptm_prepare_secondary(int cpu)
     sptm_alloc_vncr_pages(vcpu, true);
     if (sptm_host_gxf_rw)
         gxf_alloc_stacks(cpu);
+    /* Reset transient vGL2/vEL2 state while preserving vncr_page, avncr_page, and vgl1 across S2R */
+    memset(&vcpu->vgl2, 0, sizeof(vcpu->vgl2));
+    vcpu->vhcr_el2 = 0;
+    vcpu->hacr_el2_shadow = 0;
+    vcpu->tpidr_gl2 = 0;
+    vcpu->guest_gxf_live = false;
     vcpu->domain = HV_SPTM_DOM_VGL2_SPTM;
     vcpu->guest_vhe = true;
     /*
@@ -1662,4 +1700,593 @@ void hv_sptm_dump_stats(int cpu)
            vcpu->stats.genter_traps, vcpu->stats.hvc_traps, vcpu->stats.msr_traps,
            vcpu->stats.ctrr_traps, vcpu->stats.gxf_sysreg_traps, vcpu->stats.nv_sysreg_traps,
            vcpu->stats.domain_switches);
+}
+
+/*
+ * Detached S2R mode: pure-C Stage-2 hooks and warm-wake resume for running
+ * macOS guests across deep Suspend-to-RAM without a USB host proxy.
+ *
+ * Hooks installed:
+ *   1. AMCC CTRR shadow across all planes (/chosen/lock-regs/amcc)
+ *   2. Per-CPU RVBAR shadow (/cpus/cpu*) keeping hardware RVBAR on Graviton
+ *   3. PMGR CPUSTART/CPUSTOP: passes CPU_STOP and CPU_WAKE straight through to
+ *      hardware so macOS can power down secondary cores for S2R, while
+ *      relaunching secondaries via smp_relaunch_secondary() + hv_start_secondary().
+ *   4. AON_PST_COMMIT: cleans/invalidates EL2 caches to DRAM right before WFI
+ *      (and optionally captures a pre-WFI register snapshot when drop-on-wake
+ *      is requested).
+ */
+#define SPTM_AMCC_MAX_PLANES 16
+#define SPTM_AMCC_REGS       20 /* 0x50 / 4 */
+
+static u64 sptm_amcc_base;
+static u64 sptm_amcc_stride;
+static u32 sptm_amcc_planes;
+static u32 sptm_amcc_ctrr[SPTM_AMCC_MAX_PLANES][SPTM_AMCC_REGS];
+
+static u64 sptm_cpu_impl_reg[MAX_CPUS];
+static u32 sptm_cpu_reg[MAX_CPUS];
+static bool sptm_cpu_valid[MAX_CPUS];
+static u64 sptm_guest_rvbars[MAX_CPUS];
+static u64 sptm_cpustart_base;
+static u64 sptm_wdt0_ctl;
+static u64 sptm_wdt2_ctl;
+
+static void sptm_disarm_wdt(void)
+{
+    if (sptm_wdt0_ctl)
+        write32(sptm_wdt0_ctl, 0);
+    if (sptm_wdt2_ctl)
+        write32(sptm_wdt2_ctl, 0);
+    sysop("dsb sy");
+}
+
+static bool sptm_amcc_ctrr_hook(struct exc_info *ctx, u64 ipa, u64 *val, bool write, int width)
+{
+    (void)ctx;
+    if (!sptm_amcc_stride || ipa < sptm_amcc_base + 0xaa0)
+        return false;
+
+    u64 rel = ipa - sptm_amcc_base;
+    u32 pl = (u32)(rel / sptm_amcc_stride);
+    u64 off = (rel % sptm_amcc_stride) - 0xaa0;
+    if (pl >= sptm_amcc_planes || off >= 0x50 || (off & 3))
+        return false;
+
+    u32 idx = (u32)(off >> 2);
+    if (write) {
+        sptm_amcc_ctrr[pl][idx] = (u32)(*val);
+        if (width == 3 && idx + 1 < SPTM_AMCC_REGS)
+            sptm_amcc_ctrr[pl][idx + 1] = (u32)(*val >> 32);
+    } else {
+        u64 v = sptm_amcc_ctrr[pl][idx];
+        if (width == 3 && idx + 1 < SPTM_AMCC_REGS)
+            v |= ((u64)sptm_amcc_ctrr[pl][idx + 1]) << 32;
+        *val = v;
+    }
+    return true;
+}
+
+static bool sptm_rvbar_hook(struct exc_info *ctx, u64 ipa, u64 *val, bool write, int width)
+{
+    (void)ctx;
+    (void)width;
+    u64 base = ipa & ~7ULL;
+    for (int cid = 0; cid < MAX_CPUS; cid++) {
+        if (!sptm_cpu_valid[cid] || sptm_cpu_impl_reg[cid] != base)
+            continue;
+        if (write)
+            sptm_guest_rvbars[cid] = (*val) & ~0xfffULL;
+        else
+            *val = sptm_guest_rvbars[cid] | 1ULL;
+        return true;
+    }
+    return false;
+}
+
+static bool sptm_cpustart_hook(struct exc_info *ctx, u64 ipa, u64 *val, bool write, int width)
+{
+    if (!write)
+        return hv_pa_rw(ctx, ipa, val, false, width);
+
+    u64 off = ipa - sptm_cpustart_base;
+    u32 data = (u32)(*val);
+
+    if (off == 0x00) {
+        /* CPU_STOP: pass through to hardware so secondary cores power down for S2R */
+        write32(ipa, data);
+        for (int cid = 0; cid < MAX_CPUS; cid++) {
+            if (data & BIT(cid)) {
+                hv_started_cpus[cid] = false;
+                __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(cid), __ATOMIC_ACQUIRE);
+                smp_mark_dead(cid);
+            }
+        }
+        return true;
+    }
+
+    if (off == 0x04) {
+        /* CPU_WAKE: pass through to hardware */
+        write32(ipa, data);
+        return true;
+    }
+
+    if (off >= 0x08) {
+        u32 cluster = (u32)((off - 8) / 4);
+        u64 zero_regs[4] = {0, 0, 0, 0};
+        for (u32 core = 0; core < 32; core++) {
+            if (!(data & BIT(core)))
+                continue;
+            u32 target_reg = (cluster << 8) | core;
+            for (int cid = 0; cid < MAX_CPUS; cid++) {
+                if (!sptm_cpu_valid[cid] || sptm_cpu_reg[cid] != target_reg)
+                    continue;
+                if (!hv_started_cpus[cid]) {
+                    if (!smp_is_alive(cid))
+                        smp_relaunch_secondary(cid);
+                    if (smp_is_alive(cid))
+                        hv_start_secondary(cid, (void *)sptm_guest_rvbars[cid], zero_regs);
+                }
+                break;
+            }
+        }
+        return true;
+    }
+
+    return true;
+}
+
+static void sptm_capture_pre_wfi_snapshot(void)
+{
+    u64 *sys = (u64 *)(SPTM_WAKE_MAILBOX + 0x100ULL);
+    memset(sys, 0, 0x100);
+    sys[0] = mrs(SCTLR_EL12);
+    sys[1] = mrs(CNTP_CTL_EL02);
+    sys[2] = mrs(CNTV_CTL_EL02);
+    sys[3] = mrs(HCR_EL2);
+    sys[4] = mrs(HACR_EL2);
+    sys[5] = mrs(ISR_EL1);
+    sys[6] = mrs(DAIF);
+    sys[7] = mrs(CNTPCT_EL0);
+    sys[8] = mrs(s3_5_c15_c1_6);
+    sys[9] = mrs(s3_5_c15_c6_2);
+    sys[11] = mrs(SYS_IMP_APL_PMCR0);
+    sys[12] = mrs(MDSCR_EL1);
+    if (sptm_amcc_base && sptm_amcc_planes >= 4) {
+        sys[13] = read64(sptm_amcc_base + 0 * sptm_amcc_stride + 0x28000ULL);
+        sys[14] = read64(sptm_amcc_base + 1 * sptm_amcc_stride + 0x28000ULL);
+        sys[15] = read64(sptm_amcc_base + 2 * sptm_amcc_stride + 0x28000ULL);
+        sys[16] = read64(sptm_amcc_base + 3 * sptm_amcc_stride + 0x28000ULL);
+    }
+    sys[17] = mrs(CNTP_CTL_EL0);
+    sys[18] = mrs(CNTV_CTL_EL0);
+    sys[19] = mrs(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2);
+
+    u64 count = read64(SPTM_WAKE_MAILBOX + 0xA000ULL);
+    if (count > 2048)
+        count = 2048;
+    const u64 *addrs = (const u64 *)(SPTM_WAKE_MAILBOX + 0xA008ULL);
+    u32 *vals = (u32 *)(SPTM_WAKE_MAILBOX + 0x0200ULL);
+    for (u64 i = 0; i < count; i++)
+        vals[i] = read32(addrs[i]);
+
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DUMP_MAGIC, 0x53325244554D5021ULL); /* "S2RDUMP!" */
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DUMP_CNTPCT, mrs(CNTPCT_EL0));
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DUMP_COUNT, count);
+    dc_civac_range((void *)SPTM_WAKE_MAILBOX, 0x0200ULL + count * 4ULL);
+    sysop("dsb sy");
+}
+
+static bool sptm_aon_commit_hook(struct exc_info *ctx, u64 ipa, u64 *val, bool write, int width)
+{
+    if (!write)
+        return hv_pa_rw(ctx, ipa, val, false, width);
+
+    u32 v = (u32)(*val);
+    if (v & 1U) {
+        if (read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE) == 1ULL ||
+            read64(SPTM_WAKE_MAILBOX + 0xA000ULL) != 0ULL) {
+            sptm_capture_pre_wfi_snapshot();
+        }
+        /* Flush all EL2 hypervisor state & page tables to DRAM before S2R power-cut */
+        _reset_stack = _stack_bot;
+        dcsw_op_all(DCSW_OP_DCCISW);
+        sysop("dsb sy");
+    }
+
+    write32(ipa, v);
+    sysop("dsb sy");
+    return true;
+}
+
+static bool sptm_adt_get_u64_flex(int node, const char *prop, u64 *out)
+{
+    u32 len = 0;
+    const void *p = adt_getprop(adt, node, prop, &len);
+    if (!p)
+        return false;
+    if (len == 8) {
+        memcpy(out, p, 8);
+        return true;
+    }
+    if (len == 4) {
+        u32 v = 0;
+        memcpy(&v, p, 4);
+        *out = v;
+        return true;
+    }
+    return false;
+}
+
+u64 hv_sptm_setup_detached(u64 ctrr_a_lo, u64 ctrr_a_hi, u64 ctrr_c_lo, u64 ctrr_c_hi,
+                           u64 default_rvbar, u64 flags)
+{
+    sptm_detached = true;
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE,
+            (flags & HV_SPTM_DETACHED_DROP_ON_WAKE) ? 1ULL : 0ULL);
+
+    /* 0. Discover WDT control registers from ADT for emergency/drop-on-wake disarm */
+    sptm_wdt0_ctl = 0;
+    sptm_wdt2_ctl = 0;
+    int wdt_path[8];
+    int wdt_node = adt_path_offset_trace(adt, "/arm-io/wdt", wdt_path);
+    if (wdt_node >= 0) {
+        u64 wdt_base = 0;
+        if (adt_get_reg(adt, wdt_path, "reg", 0, &wdt_base, NULL) == 0 && wdt_base)
+            sptm_wdt0_ctl = wdt_base + 0x1cULL;
+        u32 wdt_ver = 0;
+        if (ADT_GETPROP(adt, wdt_node, "wdt-version", &wdt_ver) >= 0 &&
+            (wdt_ver == 2 || wdt_ver == 3)) {
+            u64 wdt2 = 0;
+            if (adt_get_reg(adt, wdt_path, "reg", 2, &wdt2, NULL) == 0 && wdt2)
+                sptm_wdt2_ctl = wdt2;
+        }
+    }
+
+    /* 1. AMCC CTRR shadow across all planes */
+    int amcc = adt_path_offset(adt, "/chosen/lock-regs/amcc");
+    if (amcc >= 0) {
+        u64 ap_base = 0, plane_count = 0, plane_stride = 0;
+        if (sptm_adt_get_u64_flex(amcc, "aperture-phys-addr", &ap_base) &&
+            sptm_adt_get_u64_flex(amcc, "plane-count", &plane_count) &&
+            sptm_adt_get_u64_flex(amcc, "plane-stride", &plane_stride) && plane_count > 0 &&
+            plane_count <= SPTM_AMCC_MAX_PLANES) {
+            sptm_amcc_base = ap_base;
+            sptm_amcc_stride = plane_stride;
+            sptm_amcc_planes = (u32)plane_count;
+            memset(sptm_amcc_ctrr, 0, sizeof(sptm_amcc_ctrr));
+            for (u32 pl = 0; pl < sptm_amcc_planes; pl++) {
+                sptm_amcc_ctrr[pl][0] = (u32)ctrr_a_lo;
+                sptm_amcc_ctrr[pl][4] = (u32)ctrr_a_hi;
+                sptm_amcc_ctrr[pl][8] = 1;
+                sptm_amcc_ctrr[pl][12] = 1;
+                sptm_amcc_ctrr[pl][16] = 1;
+
+                sptm_amcc_ctrr[pl][1] = (u32)ctrr_a_lo;
+                sptm_amcc_ctrr[pl][5] = (u32)ctrr_a_hi;
+                sptm_amcc_ctrr[pl][9] = 1;
+                sptm_amcc_ctrr[pl][13] = 1;
+                sptm_amcc_ctrr[pl][17] = 1;
+
+                sptm_amcc_ctrr[pl][2] = (u32)ctrr_c_lo;
+                sptm_amcc_ctrr[pl][6] = (u32)ctrr_c_hi;
+
+                hv_map_hook(ap_base + pl * plane_stride + 0xaa0, sptm_amcc_ctrr_hook, 0x50);
+            }
+            printf("HV-SPTM: detached AMCC CTRR hooks installed (%u planes @ 0x%lx)\n",
+                   sptm_amcc_planes, sptm_amcc_base);
+        }
+    }
+
+    /* 2. Per-CPU RVBAR hooks */
+    memset(sptm_cpu_valid, 0, sizeof(sptm_cpu_valid));
+    int cpus = adt_path_offset(adt, "/cpus");
+    if (cpus >= 0) {
+        int node = cpus;
+        ADT_FOREACH_CHILD(adt, node)
+        {
+            u32 cid = 0, reg = 0;
+            u64 impl_reg[2] = {0, 0};
+            if (ADT_GETPROP(adt, node, "cpu-id", &cid) < 0 ||
+                ADT_GETPROP(adt, node, "reg", &reg) < 0 ||
+                ADT_GETPROP_ARRAY(adt, node, "cpu-impl-reg", impl_reg) < 0)
+                continue;
+            if (cid >= MAX_CPUS)
+                continue;
+            sptm_cpu_impl_reg[cid] = impl_reg[0];
+            sptm_cpu_reg[cid] = reg;
+            sptm_cpu_valid[cid] = true;
+            sptm_guest_rvbars[cid] = default_rvbar & ~0xfffULL;
+            if ((int)cid != boot_cpu_idx)
+                hv_sptm_prepare_secondary((int)cid);
+            hv_map_hook(impl_reg[0], sptm_rvbar_hook, 8);
+        }
+        printf("HV-SPTM: detached RVBAR hooks installed (default=0x%lx)\n",
+               (u64)(default_rvbar & ~0xfffULL));
+    }
+
+    /* 3. PMGR CPUSTART/CPUSTOP hook + AON_PST_COMMIT flush/snapshot hook */
+    int pmgr_path[8];
+    int pmgr = adt_path_offset_trace(adt, "/arm-io/pmgr", pmgr_path);
+    if (pmgr >= 0) {
+        u64 pmgr_base = 0;
+        if (adt_get_reg(adt, pmgr_path, "reg", 0, &pmgr_base, NULL) == 0) {
+            u64 off = 0x34000;
+            switch (chip_id) {
+                case T8103:
+                case T6000:
+                case T6001:
+                case T6002:
+                    off = 0x54000;
+                    break;
+                case T6020:
+                case T6021:
+                case T6022:
+                    off = 0x28000;
+                    break;
+                case T6031:
+                case T6034:
+                case T6040:
+                case T6041:
+                case T6050:
+                    off = 0x88000;
+                    break;
+                default:
+                    off = 0x34000;
+                    break;
+            }
+            sptm_cpustart_base = pmgr_base + off;
+            hv_map_hook(sptm_cpustart_base, sptm_cpustart_hook, 0x20);
+            printf("HV-SPTM: detached CPUSTART/CPUSTOP hook installed @ 0x%lx\n",
+                   sptm_cpustart_base);
+        }
+
+        u64 aon_pst_base = 0;
+        if (adt_get_reg(adt, pmgr_path, "reg", 31, &aon_pst_base, NULL) == 0 && aon_pst_base) {
+            u64 commit_addr = aon_pst_base + 0x4000ULL;
+            hv_map_hook(commit_addr, sptm_aon_commit_hook, 4);
+            printf("HV-SPTM: detached AON_PST_COMMIT hook installed @ 0x%lx\n", commit_addr);
+        }
+    }
+
+    sysop("dsb ishst");
+    sysop("tlbi vmalls12e1is");
+    sysop("dsb ish");
+    sysop("isb");
+    return SPTM_WAKE_MAILBOX;
+}
+
+void hv_sptm_prepare_detached_entry(void)
+{
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_MAGIC, 0ULL);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_CURRENTEL, 0ULL);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_CNTPCT, 0ULL);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_BOOTARGS, boot_args_addr);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WARM_WAKE, 0ULL);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DUMP_MAGIC, 0ULL);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DUMP_CNTPCT, 0ULL);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DUMP_COUNT, 0ULL);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_MPIDR, 0ULL);
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WAKE_COUNT, 0ULL);
+    dc_civac_range((void *)SPTM_WAKE_MAILBOX, 0x100);
+    printf("HV-SPTM: entering detached S2R mode (mailbox @ 0x%lx, drop_on_wake=%lu)\n",
+           SPTM_WAKE_MAILBOX, read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE));
+
+    sptm_park_secondaries = false;
+    _reset_stack = _stack_bot;
+    dc_civac_range(&_reset_stack, sizeof(_reset_stack));
+    dc_civac_range(&boot_cpu_mpidr, sizeof(boot_cpu_mpidr));
+    dc_civac_range(&boot_cpu_idx, sizeof(boot_cpu_idx));
+    dc_civac_range(&sptm_enabled, sizeof(sptm_enabled));
+    dc_civac_range(&sptm_detached, sizeof(sptm_detached));
+    dc_civac_range(&sptm_wdt0_ctl, sizeof(sptm_wdt0_ctl));
+    dc_civac_range(&sptm_wdt2_ctl, sizeof(sptm_wdt2_ctl));
+    sysop("dsb sy");
+
+    /* Relinquish USB proxy and debug UART so the guest owns all USB/ATC hardware for S2R */
+    for (int i = 0; i < IODEV_MAX; i++)
+        iodev_set_usage(i, 0);
+    usb_iodev_shutdown_unused();
+    uart_disable();
+    msr(CNTP_CTL_EL0, 0);
+    msr(CNTV_CTL_EL0, 0);
+    sysop("isb");
+}
+
+void hv_sptm_wake_hpms_s0(void)
+{
+    int spmi_node = adt_path_offset(adt, "/arm-io/nub-spmi-a0");
+    if (spmi_node < 0)
+        return;
+
+    s32 gen = 0;
+    (void)ADT_GETPROP(adt, spmi_node, "gen", &gen);
+    bool is_ace3 = (gen >= 4);
+
+    spmi_dev_t *spmi = spmi_init("/arm-io/nub-spmi-a0");
+    if (!spmi)
+        return;
+
+    int child = spmi_node;
+    ADT_FOREACH_CHILD(adt, child)
+    {
+        const char *name = adt_get_name(adt, child);
+        if (!name || memcmp(name, "hpm", 3) != 0)
+            continue;
+
+        u32 len = 0;
+        const u8 *reg = adt_getprop(adt, child, "reg", &len);
+        if (!reg || len < 1)
+            continue;
+        u8 usid = reg[0] & 0x0fU;
+        bool dev_ace3 = is_ace3 || adt_is_compatible(adt, child, "usb-pd,ace3");
+        u8 data_reg = dev_ace3 ? 0xa0U : 0x20U;
+
+        spmi_send_wakeup(spmi, usid);
+        mdelay(15);
+
+        /* DATA1 (page 0x09) <- 0 (S0) */
+        if (spmi_reg0_write(spmi, usid, 0x09) == 0) {
+            mdelay(2);
+            u8 zero = 0;
+            spmi_ext_write(spmi, usid, data_reg, &zero, 1);
+            if (dev_ace3)
+                spmi_reg0_write(spmi, usid, 0x09);
+        }
+
+        /* CMD1 (page 0x08) <- "SSPS" */
+        if (spmi_reg0_write(spmi, usid, 0x08) == 0) {
+            mdelay(2);
+            spmi_ext_write(spmi, usid, data_reg, (const u8 *)"SSPS", 4);
+            if (dev_ace3)
+                spmi_reg0_write(spmi, usid, 0x08);
+        }
+        mdelay(20);
+    }
+
+    spmi_shutdown(spmi);
+}
+
+void hv_sptm_warm_resume_primary(void)
+{
+    if (read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_DROP_ON_WAKE) == 1ULL) {
+        sptm_disarm_wdt();
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_MAGIC, 0x57414b455f485621ULL); /* "WAKE_HV!" */
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_CURRENTEL, mrs(CurrentEL));
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_CNTPCT, mrs(CNTPCT_EL0));
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WARM_WAKE, 1ULL);
+        write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_MPIDR, mrs(MPIDR_EL1));
+        sysop("dsb sy");
+
+        u64 saved_ba = read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_BOOTARGS);
+        _start(saved_ba);
+    }
+
+    msr(DAIF, 7ULL << 6);
+    msr(TPIDR_EL2, boot_cpu_idx);
+    init_cpu();
+
+    /* Enable VHE (E2H=1) before re-enabling EL2 MMU via preserved mmu_pt_L0 */
+    msr(HCR_EL2, HCR_API | HCR_APK | HCR_TEA | HCR_E2H | HCR_RW | HCR_TGE | HCR_AMO | HCR_IMO |
+                     HCR_FMO);
+    sysop("isb");
+
+    mmu_resume_primary();
+
+    msr(CNTP_CTL_EL0, 0);
+    msr(CNTV_CTL_EL0, 0);
+    msr(CNTP_CTL_EL02, 0);
+    msr(CNTV_CTL_EL02, 0);
+    if (cpu_features->fast_ipi) {
+        reg_clr(SYS_IMP_APL_PMCR0, PMCR0_IACT | PMCR0_IMODE_MASK);
+        msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
+    }
+
+    hv_reset_runtime_state();
+    smp_reset_secondaries();
+    hv_resume_primary_hw();
+    sptm_park_secondaries = false;
+
+    struct hv_sptm_vcpu *vcpu = &sptm_vcpus[boot_cpu_idx];
+    /* Preserve vncr_page, avncr_page, vgl1 (cL4 state), and ctrr across S2R */
+    memset(&vcpu->vgl2, 0, sizeof(vcpu->vgl2));
+    memset(&vcpu->stats, 0, sizeof(vcpu->stats));
+    vcpu->vhcr_el2 = 0;
+    vcpu->hacr_el2_shadow = 0;
+    vcpu->tpidr_gl2 = 0;
+    vcpu->guest_gxf_live = false;
+    vcpu->domain = HV_SPTM_DOM_VGL2_SPTM;
+    vcpu->guest_vhe = true;
+
+    sptm_apply_cpu_config(vcpu);
+    hv_sptm_enter_prep();
+
+    u64 wc = read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WAKE_COUNT) + 1ULL;
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WAKE_COUNT, wc);
+
+    hv_apply_time_stealing_offset();
+    u64 entry = sptm_guest_rvbars[boot_cpu_idx];
+    hv_enter_guest(0, 0, 0, 0, (void *)entry);
+
+    hv_sptm_detached_panic(NULL, 0xff, 0);
+}
+
+void hv_sptm_detached_panic(struct exc_info *ctx, u32 reason, u32 type)
+{
+    static volatile bool in_panic = false;
+    if (in_panic)
+        wdt_reboot();
+    in_panic = true;
+
+    msr(DAIF, 7ULL << 6);
+    msr(CNTP_CTL_EL0, 0);
+    msr(CNTV_CTL_EL0, 0);
+    msr(CNTP_CTL_EL02, 0);
+    msr(CNTV_CTL_EL02, 0);
+    msr(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, 0);
+    sysop("isb");
+
+    /* Park secondary CPUs before touching SPMI/SAPT/USB */
+    sptm_park_secondaries = true;
+    sysop("dsb sy");
+    for (int t = 0; t < 200; t++) {
+        u64 others = __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE) & ~BIT(smp_id());
+        if (!others)
+            break;
+        for (int cid = 0; cid < MAX_CPUS; cid++) {
+            if (others & BIT(cid))
+                smp_send_ipi(cid);
+        }
+        udelay(500);
+    }
+
+    u64 *exc = (u64 *)(SPTM_WAKE_MAILBOX + 0x180ULL);
+    exc[0] = 0x45584344554d5021ULL; /* "EXCDUMP!" */
+    exc[1] = ((u64)reason << 32) | type;
+    exc[2] = smp_id();
+    exc[3] = mrs(CNTPCT_EL0);
+    if (ctx) {
+        exc[4] = ctx->elr;
+        exc[5] = ctx->esr;
+        exc[6] = ctx->far;
+        exc[7] = ctx->spsr;
+        exc[8] = ctx->afsr1;
+        exc[9] = ctx->regs[0];
+        exc[10] = ctx->regs[1];
+        exc[11] = ctx->regs[2];
+        exc[12] = ctx->regs[3];
+    }
+
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_MAGIC, 0x57414b455f485621ULL); /* "WAKE_HV!" */
+    write64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WARM_WAKE, 1ULL);
+    sptm_disarm_wdt();
+
+    /* Tear down GL2/HV while keeping EL2 MMU & heap live */
+    if (in_gl12()) {
+        sptm_teardown_gl2_cb();
+        hv_leave_gl2();
+    } else if (gxf_enabled()) {
+        gl2_call(sptm_teardown_gl2_cb, 0, 0, 0, 0);
+    } else {
+        msr(VBAR_EL1, (u64)_vectors_start);
+        msr(HCR_EL2,
+            HCR_API | HCR_APK | HCR_TEA | HCR_E2H | HCR_RW | HCR_TGE | HCR_AMO | HCR_IMO | HCR_FMO);
+        sysop("isb");
+    }
+
+    sptm_enabled = false;
+    sptm_detached = false;
+    sapt_disable();
+    wdt_disable();
+
+    /* Reset guest USB-DRD, wake HPMs to S0, and drop into USB proxy for debugging */
+    usb_iodev_shutdown_unused();
+    hv_sptm_wake_hpms_s0();
+    usb_reset_init();
+    usb_init();
+    usb_iodev_init();
+
+    uartproxy_run(NULL);
+    while (1)
+        wdt_reboot();
 }

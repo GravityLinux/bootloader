@@ -149,6 +149,7 @@ typedef enum {
     P_HV_SPTM_INIT,
     P_HV_SPTM_SEED_CTRR,
     P_HV_SPTM_STATS,
+    P_HV_SPTM_SETUP_DETACHED,
 
     P_FB_INIT = 0xd00,
     P_FB_SHUTDOWN,

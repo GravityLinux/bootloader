@@ -79,6 +79,7 @@ void virtio_put_buffer(u64 base, int qu, u32 id, u32 len);
 
 /* Exceptions */
 void hv_get_context(struct exc_info *ctx);
+void hv_exc_reset_pcpu(void);
 void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type, void *extra);
 void hv_exc_sync(struct exc_info *ctx, u64 *aspsr);
 void hv_update_fiq(void);
@@ -124,6 +125,10 @@ void hv_config_sme(bool verbose);
 void hv_init(void);
 void hv_start(void *entry, u64 regs[4]);
 void hv_start_secondary(int cpu, void *entry, u64 regs[4]);
+void hv_resume_primary_hw(void);
+void hv_restore_primary_vectors(void);
+void hv_reset_runtime_state(void);
+void hv_unlock_bhl(void);
 void hv_exit_cpu(int cpu);
 void hv_rendezvous(void);
 bool hv_switch_cpu(int cpu);
