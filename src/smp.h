@@ -18,6 +18,10 @@ void smp_secondary_prep_el3(void);
 
 void smp_start_secondaries(void);
 void smp_stop_secondaries(bool deep_sleep);
+bool smp_start_cpu_id(int index);
+void smp_reset_secondaries(void);
+void smp_mark_dead(int cpu);
+void smp_request_cpu_stop(int index);
 
 #define smp_call0(i, f)          smp_call4(i, f, 0, 0, 0, 0)
 #define smp_call1(i, f, a)       smp_call4(i, f, a, 0, 0, 0)
@@ -31,6 +35,10 @@ u64 smp_wait(int cpu);
 bool smp_is_alive(int cpu);
 uint64_t smp_get_mpidr(int cpu);
 u64 smp_get_release_addr(int cpu);
+u32 smp_get_cpu_count(void);
+u32 smp_get_ecore_count(void);
+u32 smp_get_cluster_count(void);
+int smp_get_cpu_node(int cpu);
 void smp_set_wfe_mode(bool new_mode);
 void smp_send_ipi(int cpu);
 
