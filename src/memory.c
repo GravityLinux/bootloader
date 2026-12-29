@@ -7,6 +7,7 @@
 #include "exception.h"
 #include "fb.h"
 #include "gxf.h"
+#include "heapblock.h"
 #include "malloc.h"
 #include "mcc.h"
 #include "smp.h"
@@ -47,6 +48,7 @@ CACHE_RANGE_OP(dc_cvau_range, "dc cvau")
 CACHE_RANGE_OP(dc_civac_range, "dc civac")
 
 extern u8 _stack_top[];
+extern u8 _stack_bot[];
 
 uint64_t ram_base = 0;
 static uint64_t mmu_ctrr_l3_end = 0;
@@ -180,6 +182,38 @@ enum SPRR_val_t {
 
 static u64 *mmu_pt_L0;
 
+/*
+ * Contiguous bump pool allocated from heapblock (outside CTXR-D / .bss) so
+ * Graviton's page tables can be reserved as a single range across Linux
+ * handoff and S2R warm wake without shrinking restricted-exec-pool or walking
+ * the page-table tree. Falls back to memalign() if HV exceeds the pool.
+ */
+#define MMU_PT_POOL_SIZE (2 * SZ_1M)
+static u8 *mmu_pt_pool;
+static size_t mmu_pt_pool_used;
+
+static void *mmu_pt_alloc(size_t size)
+{
+    size_t aligned = ALIGN_UP(size, PAGE_SIZE);
+    if (!mmu_pt_pool)
+        mmu_pt_pool = heapblock_alloc_aligned(MMU_PT_POOL_SIZE, PAGE_SIZE);
+    if (mmu_pt_pool && mmu_pt_pool_used + aligned <= MMU_PT_POOL_SIZE) {
+        void *p = mmu_pt_pool + mmu_pt_pool_used;
+        mmu_pt_pool_used += aligned;
+        return p;
+    }
+    return memalign(PAGE_SIZE, size);
+}
+
+bool mmu_get_pagetable_range(u64 *start, u64 *size)
+{
+    if (!mmu_pt_pool || !mmu_pt_pool_used)
+        return false;
+    *start = (u64)mmu_pt_pool;
+    *size = ALIGN_UP(mmu_pt_pool_used, PAGE_SIZE);
+    return true;
+}
+
 #define MMU_MAX_PENDING_PTE_UPDATES 16384
 struct mmu_pending_pte_update {
     u64 *slot;
@@ -258,7 +292,7 @@ static u64 *mmu_pt_get_l1(u64 from)
     if (L0_IS_TABLE(l0d))
         return (u64 *)(l0d & PTE_TARGET_MASK);
 
-    u64 *l1 = (u64 *)memalign(PAGE_SIZE, ENTRIES_PER_L1_TABLE * sizeof(u64));
+    u64 *l1 = (u64 *)mmu_pt_alloc(ENTRIES_PER_L1_TABLE * sizeof(u64));
     assert(!IS_PTE(l0d));
     memset64(l1, 0, ENTRIES_PER_L1_TABLE * sizeof(u64));
 
@@ -301,7 +335,7 @@ static u64 *mmu_pt_get_l2(u64 from)
     if (L1_IS_TABLE(l1d))
         return (u64 *)(l1d & PTE_TARGET_MASK);
 
-    u64 *l2 = (u64 *)memalign(PAGE_SIZE, ENTRIES_PER_L2_TABLE * sizeof(u64));
+    u64 *l2 = (u64 *)mmu_pt_alloc(ENTRIES_PER_L2_TABLE * sizeof(u64));
     if (IS_PTE(l1d)) {
         u64 l2d = l1d;
         l2d &= ~PTE_TYPE;
@@ -368,7 +402,7 @@ static void mmu_pt_map_l3(u64 from, u64 to, u64 size)
         if (!new_table) {
             l3 = (u64 *)(old & PTE_TARGET_MASK);
         } else {
-            l3 = memalign(PAGE_SIZE, ENTRIES_PER_L3_TABLE * sizeof(u64));
+            l3 = mmu_pt_alloc(ENTRIES_PER_L3_TABLE * sizeof(u64));
 
             if (IS_PTE(old)) {
                 u64 entry = (old & ~PTE_TYPE) | FIELD_PREP(PTE_TYPE, PTE_PAGE);
@@ -478,7 +512,7 @@ int mmu_map(u64 from, u64 to, u64 size)
 
 static void mmu_init_pagetables(void)
 {
-    mmu_pt_L0 = memalign(PAGE_SIZE, sizeof(u64) * ENTRIES_PER_L0_TABLE);
+    mmu_pt_L0 = mmu_pt_alloc(sizeof(u64) * ENTRIES_PER_L0_TABLE);
     memset64(mmu_pt_L0, 0, sizeof(u64) * ENTRIES_PER_L0_TABLE);
     return;
 }
@@ -915,7 +949,7 @@ void mmu_init(void)
     printf("MMU: running with MMU and caches enabled!\n");
 }
 
-static void mmu_secondary_setup(void)
+static void mmu_enable_current(void *stack, size_t stack_size)
 {
     mmu_configure();
     if (cpu_features->mmu_sprr)
@@ -951,10 +985,20 @@ static void mmu_secondary_setup(void)
      * both to be safe since this code only runs once after a core is started for the first time.
      */
     sysop("dsb sy"); // ensure all stores to RAM with Device-nGnRnE semantics are completed
-    dc_ivac_range(secondary_stacks[smp_id()], SECONDARY_STACK_SIZE);
+    dc_ivac_range(stack, stack_size);
     sysop("dsb sy"); // ensure cache invalidation is completed
 
     write_sctlr(sctlr);
+}
+
+static void mmu_secondary_setup(void)
+{
+    mmu_enable_current(secondary_stacks[smp_id()], SECONDARY_STACK_SIZE);
+}
+
+void mmu_resume_primary(void)
+{
+    mmu_enable_current(_stack_top, (size_t)(_stack_bot - _stack_top));
 }
 
 void mmu_init_secondary(int cpu)
