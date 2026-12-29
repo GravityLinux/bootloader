@@ -234,20 +234,22 @@ struct entry {
     int index;
 };
 
-struct entry dapf_entries[] = {
-    {"/arm-io/dart-aop", 1},     {"/arm-io/dart-mtp", 1},
-    {"/arm-io/dart-pmp", 1},     {"/arm-io/dart-pmp0", 1},
-    {"/arm-io/dart-dcp", 1},
-    {"/arm-io/dart-dcpext0", 1}, {"/arm-io/dart-isp", 5},
-    {"/arm-io/dart-isp0", 5},    {"/arm-io/dart-ane", 3},
-    {"/arm-io/dart-ane0", 3},    {"/arm-io/dart-ave", 3},
-    {"/arm-io/dart-ave0", 3},    {"/arm-io/dart-ave1", 3},
+static const struct entry dapf_aon_entries[] = {
+    {"/arm-io/dart-aop", 1},
+    {"/arm-io/dart-mtp", 1},
     {NULL, -1},
 };
 
-static int dapf_table_index(const char *path)
+static const struct entry dapf_non_aon_entries[] = {
+    {"/arm-io/dart-pmp", 1},     {"/arm-io/dart-pmp0", 1}, {"/arm-io/dart-dcp", 1},
+    {"/arm-io/dart-dcpext0", 1}, {"/arm-io/dart-isp", 5},  {"/arm-io/dart-isp0", 5},
+    {"/arm-io/dart-ane", 3},     {"/arm-io/dart-ane0", 3}, {"/arm-io/dart-ave", 3},
+    {"/arm-io/dart-ave0", 3},    {"/arm-io/dart-ave1", 3}, {NULL, -1},
+};
+
+static int dapf_table_index(const struct entry *table, const char *path)
 {
-    for (struct entry *entry = dapf_entries; entry->path; entry++) {
+    for (const struct entry *entry = table; entry->path; entry++) {
         if (!strcmp(entry->path, path))
             return entry->index;
     }
@@ -314,7 +316,7 @@ static int dapf_reg_index(const char *path)
     return DAPF_REG_UNKNOWN;
 }
 
-int dapf_init_all(void)
+int dapf_init_all(bool aon)
 {
     int ret = 0;
     int count = 0;
@@ -331,9 +333,15 @@ int dapf_init_all(void)
         char path[64];
         snprintf(path, sizeof(path), "/arm-io/%s", adt_get_name(adt, node));
 
+        if (!aon && dapf_table_index(dapf_aon_entries, path) != DAPF_REG_NONE)
+            continue;
+
         int index = dapf_reg_index(path);
-        if (index == DAPF_REG_UNKNOWN)
-            index = dapf_table_index(path);
+        if (index == DAPF_REG_UNKNOWN) {
+            index = dapf_table_index(dapf_non_aon_entries, path);
+            if (index == DAPF_REG_NONE && aon)
+                index = dapf_table_index(dapf_aon_entries, path);
+        }
         if (index == DAPF_REG_NONE)
             continue;
 
