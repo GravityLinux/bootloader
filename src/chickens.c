@@ -205,6 +205,8 @@ static bool probe_macho_unlocked(void)
      */
     if (in_el3())
         msr(VBAR_EL3, _vectors_start);
+    else if (in_el2() && !(mrs(HCR_EL2) & HCR_E2H))
+        msr(VBAR_EL2, _vectors_start);
     else
         msr(VBAR_EL1, _vectors_start);
     sysop("isb");
