@@ -143,7 +143,6 @@ enum apcie_type {
     APCIE_T8132 = 4,
     APCIE_T8140 = 5,
     APCIE_T8142 = 6,
-    APCIE_T6050 = 7,
 };
 
 struct reg_info {
@@ -245,7 +244,7 @@ static const struct reg_info regs_t8142 = {
 };
 
 static const struct reg_info regs_t6050 = {
-    .type = APCIE_T6050,
+    .type = APCIE_T8142,
     .compat = APCIE_T8122,
     .shared_reg_count = 16,
     .config_idx = 0,
@@ -445,10 +444,7 @@ static int pcie_init_controller(int controller, const char *path)
     if (state->pcie_regs->compat == APCIE_T8122 || state->pcie_regs->type == APCIE_T8140) {
         // The T8122 init seems very similar to the T602X, with different offsets,
         // and with reg[2], [3] and [4] coalesced to reg[2] in the ADT.
-        state->phy_base[0] +=
-            (state->pcie_regs->type == APCIE_T8142 || state->pcie_regs->type == APCIE_T6050)
-                ? 0x20000
-                : 0x8000;
+        state->phy_base[0] += (state->pcie_regs->type == APCIE_T8142) ? 0x20000 : 0x8000;
         state->phy_common_base += 0x4000;
     }
 
@@ -582,7 +578,10 @@ static int pcie_init_controller(int controller, const char *path)
             }
         }
 
-        /* T8142 PHY-IP post-tuning write; the bit's function is unknown. */
+        /*
+         * T8142 PHY-IP post-tuning write; the bit's function is unknown.
+         * TODO: check on T6050; this write was only found on T8142.
+         */
         if (state->pcie_regs->type == APCIE_T8142)
             clear32(state->phy_ip_base[phy] + 0x90, BIT(16));
 
@@ -607,8 +606,7 @@ static int pcie_init_controller(int controller, const char *path)
         for (int phy = 0; phy < state->num_phys; phy++) {
             if (state->pcie_regs->type == APCIE_T602X) {
                 set32(state->phy_base[phy] + APCIE_PHY_CTRL, 0x300);
-            } else if (state->pcie_regs->type == APCIE_T8142 ||
-                       state->pcie_regs->type == APCIE_T6050) {
+            } else if (state->pcie_regs->type == APCIE_T8142) {
                 set32(state->phy_base[phy] + APCIE_PHY_CTRL, BIT(27));
             } else if (state->pcie_regs->compat == APCIE_T8122) {
                 set32(state->phy_base[phy] + APCIE_PHY_CTRL, 0x200);
@@ -726,7 +724,7 @@ static int pcie_init_controller(int controller, const char *path)
             write32(state->port_base[port] + 0x13c, 0x10);
             write32(state->port_base[port] + 0x800, 0x100100);
             write32(state->port_base[port] + 0x808, 0x1000ff);
-            if (state->pcie_regs->type == APCIE_T6050)
+            if (state->pcie_regs->type == APCIE_T8142)
                 write32(state->port_base[port] + 0x82c, BIT(16));
             else
                 write32(state->port_base[port] + 0x82c, 0x0);
@@ -791,7 +789,7 @@ static int pcie_init_controller(int controller, const char *path)
             set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x400);
 
             set32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
-            if (state->pcie_regs->type == APCIE_T6050) {
+            if (state->pcie_regs->type == APCIE_T8142) {
                 if (poll32(state->port_base[port] + 0xa8, BIT(0), BIT(0), 250000)) {
                     printf("pcie: Port reset handshake timed out on %s\n", bridge);
                     return -1;
