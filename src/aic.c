@@ -208,5 +208,19 @@ void aic_write(u32 reg, u32 val)
 
 uint32_t aic_ack(void)
 {
-    return read32(aic->base + aic->regs.event);
+    return aic ? read32(aic->base + aic->regs.event) : 0;
+}
+
+void aic_mask_all(void)
+{
+    if (!aic)
+        return;
+
+    u32 words = aic->max_irq >> 5;
+    for (u32 die = 0; die < aic->nr_die; die++) {
+        u64 base = aic->base + aic->regs.mask_set + (u64)die * aic->intmaskset_stride;
+        for (u32 w = 0; w < words; w++)
+            write32(base + (u64)w * 4ULL, 0xffffffffU);
+    }
+    sysop("dsb sy");
 }
