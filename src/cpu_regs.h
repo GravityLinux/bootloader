@@ -473,11 +473,12 @@
 #define AGTCNTRDIR_EL0_TRAP_CTL     BIT(0)
 
 /* Impdef state XNU round-trips, locked on M4+ */
-#define SYS_IMP_APL_WATCHDOGDIAG0   sys_reg(3, 5, 15, 2, 6)
-#define SYS_IMP_APL_S3_1_C15_C13_4  sys_reg(3, 1, 15, 13, 4)
-#define SYS_IMP_APL_S3_6_C15_C0_4   sys_reg(3, 6, 15, 0, 4)
-#define SYS_IMP_APL_S3_6_C15_C0_5   sys_reg(3, 6, 15, 0, 5)
-#define SYS_IMP_APL_S3_4_C15_C12_0  sys_reg(3, 4, 15, 12, 0)
+#define SYS_IMP_APL_WATCHDOGDIAG0  sys_reg(3, 5, 15, 2, 6)
+#define SYS_IMP_APL_S3_1_C15_C13_4 sys_reg(3, 1, 15, 13, 4)
+#define SYS_IMP_APL_S3_5_C15_C1_6  sys_reg(3, 5, 15, 1, 6)
+#define SYS_IMP_APL_S3_6_C15_C0_4  sys_reg(3, 6, 15, 0, 4)
+#define SYS_IMP_APL_S3_6_C15_C0_5  sys_reg(3, 6, 15, 0, 5)
+#define SYS_IMP_APL_S3_4_C15_C12_0 sys_reg(3, 4, 15, 12, 0)
 
 // CLPC sampler controls/counters
 #define SYS_IMP_APL_CLPC_CORE_PERF0        sys_reg(3, 7, 15, 0, 3)
