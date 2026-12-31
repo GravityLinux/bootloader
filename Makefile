@@ -112,6 +112,7 @@ CHICKENS_OBJECTS := $(patsubst %,chickens/%, \
 	cyclone_typhoon.o \
 	everest.o \
 	firestorm.o \
+	hidra_sotra.o \
 	hurricane_zephyr.o \
 	icestorm.o \
 	monsoon_mistral.o \
