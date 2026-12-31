@@ -172,8 +172,6 @@ const struct midr_part_info midr_parts[] = {
     {MIDR_PART_T8142_HIDRA_PCORE, "M5 Hidra (P core)", init_m5, &features_m4},
     {MIDR_PART_T6050_SOTRA_MCORE, "M5 Pro Sotra (M core)", init_m5, &features_m4},
     {MIDR_PART_T6050_SOTRA_PCORE, "M5 Pro Sotra (P core)", init_m5, &features_m4},
-    {MIDR_PART_T6051_SOTRAC_MCORE, "M5 Max Sotra C (M core)", NULL, &features_m4},
-    {MIDR_PART_T6051_SOTRAC_PCORE, "M5 Max Sotra C (P core)", NULL, &features_m4},
 };
 
 const struct midr_part_features features_unknown = {
