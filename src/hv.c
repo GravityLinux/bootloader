@@ -31,7 +31,11 @@ int hv_want_cpu;
 
 static bool hv_has_ecv;
 bool hv_should_exit[MAX_CPUS];
+bool hv_wfi_exit[MAX_CPUS];
 bool hv_started_cpus[MAX_CPUS];
+volatile bool hv_exiting;
+static volatile bool hv_boot_cpu_restart;
+static void *hv_boot_cpu_entry;
 u64 hv_cpus_in_guest;
 u64 hv_saved_sp[MAX_CPUS];
 
@@ -55,6 +59,7 @@ struct hv_secondary_info_t {
 
 static struct hv_secondary_info_t hv_secondary_info;
 static u64 hv_secondary_regs[MAX_CPUS][4];
+static void hv_init_secondary(struct hv_secondary_info_t *info);
 
 void hv_config_sme(bool verbose)
 {
@@ -154,7 +159,11 @@ void hv_start(void *entry, u64 regs[4])
     msr(VMPIDR_EL2, mrs(MPIDR_EL1));
 
     memset(hv_should_exit, 0, sizeof(hv_should_exit));
+    memset(hv_wfi_exit, 0, sizeof(hv_wfi_exit));
     memset(hv_started_cpus, 0, sizeof(hv_started_cpus));
+    hv_exiting = false;
+    hv_boot_cpu_restart = false;
+    hv_boot_cpu_entry = NULL;
 
     hv_started_cpus[boot_cpu_idx] = true;
 
@@ -196,12 +205,53 @@ void hv_start(void *entry, u64 regs[4])
     hv_cpus_in_guest = BIT(smp_id());
     hv_apply_time_stealing_offset();
 
-    hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
+    while (1) {
+        hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
 
-    if (hv_sptm_active())
-        hv_sptm_teardown_cpu();
+        if (hv_sptm_active())
+            hv_sptm_teardown_cpu();
 
-    __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+        __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+
+        if (!hv_should_exit[boot_cpu_idx] || __atomic_load_n(&hv_exiting, __ATOMIC_ACQUIRE))
+            break;
+
+        /*
+         * Guest powered down the boot CPU (e.g. M4+ where the boot CPU is a
+         * P-core). Park here instead of tearing down the HV until the guest
+         * restarts this CPU via CPUSTART or a full HV exit is requested.
+         */
+        hv_should_exit[boot_cpu_idx] = false;
+        hv_wfi_exit[boot_cpu_idx] = false;
+        __atomic_store_n(&hv_started_cpus[boot_cpu_idx], false, __ATOMIC_RELEASE);
+
+        while (!__atomic_load_n(&hv_boot_cpu_restart, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&hv_exiting, __ATOMIC_ACQUIRE)) {
+            udelay(1000);
+            spin_lock(&bhl);
+            hv_wdt_pet();
+            iodev_handle_events(uartproxy_iodev);
+            hv_vuart_poll();
+            spin_unlock(&bhl);
+        }
+
+        if (__atomic_load_n(&hv_exiting, __ATOMIC_ACQUIRE))
+            break;
+
+        entry = hv_boot_cpu_entry;
+        memcpy(regs, hv_secondary_regs[boot_cpu_idx], sizeof(hv_secondary_regs[boot_cpu_idx]));
+        __atomic_store_n(&hv_boot_cpu_restart, false, __ATOMIC_RELEASE);
+
+        hv_init_secondary(&hv_secondary_info);
+        hv_arm_tick(false);
+        if (hv_sptm_active())
+            hv_sptm_enter_prep();
+
+        hv_started_cpus[boot_cpu_idx] = true;
+        __atomic_or_fetch(&hv_cpus_in_guest, BIT(boot_cpu_idx), __ATOMIC_ACQUIRE);
+        hv_apply_time_stealing_offset();
+    }
+
     spin_lock(&bhl);
 
     hv_wdt_stop();
@@ -302,14 +352,10 @@ static void hv_enter_secondary(void *entry, u64 regs[4])
     if (hv_sptm_active())
         hv_sptm_teardown_cpu();
 
-    spin_lock(&bhl);
-
-    printf("HV: Exiting from CPU %d\n", smp_id());
-
-    __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
-
-    hv_started_cpus[smp_id()] = false;
-    spin_unlock(&bhl);
+    hv_should_exit[smp_id()] = false;
+    hv_wfi_exit[smp_id()] = false;
+    __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_RELEASE);
+    __atomic_store_n(&hv_started_cpus[smp_id()], false, __ATOMIC_RELEASE);
 }
 
 void hv_start_secondary(int cpu, void *entry, u64 regs[4])
@@ -317,8 +363,24 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
     if (cpu < 0 || cpu >= MAX_CPUS)
         return;
 
+    /* Wait briefly for an in-flight WFI shutdown teardown to finish. */
+    u64 deadline = mrs(CNTPCT_EL0) + mrs(CNTFRQ_EL0) / 100;
+    while (__atomic_load_n(&hv_started_cpus[cpu], __ATOMIC_ACQUIRE) && mrs(CNTPCT_EL0) < deadline)
+        sysop("yield");
+
+    hv_should_exit[cpu] = false;
+    hv_wfi_exit[cpu] = false;
+
     if (hv_sptm_active())
         hv_sptm_prepare_secondary(cpu);
+
+    if (cpu == boot_cpu_idx) {
+        memcpy(hv_secondary_regs[cpu], regs, sizeof(hv_secondary_regs[cpu]));
+        hv_boot_cpu_entry = entry;
+        sysop("dsb ishst");
+        __atomic_store_n(&hv_boot_cpu_restart, true, __ATOMIC_RELEASE);
+        return;
+    }
 
     mmu_init_secondary(cpu);
     smp_call4(cpu, hv_init_secondary, (u64)&hv_secondary_info, 0, 0, 0);
@@ -327,15 +389,27 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
     memcpy(hv_secondary_regs[cpu], regs, sizeof(hv_secondary_regs[cpu]));
     sysop("dsb ishst");
 
-    hv_started_cpus[cpu] = true;
+    __atomic_store_n(&hv_started_cpus[cpu], true, __ATOMIC_RELEASE);
     __atomic_or_fetch(&hv_cpus_in_guest, BIT(cpu), __ATOMIC_ACQUIRE);
     smp_call4(cpu, hv_enter_secondary, (u64)entry, (u64)hv_secondary_regs[cpu], 0, 0);
 }
 
-void hv_exit_cpu(int cpu)
+void hv_exit_cpu(int cpu, bool wait_wfi)
 {
     if (cpu == -1)
         cpu = smp_id();
+
+    if (cpu < 0 || cpu >= MAX_CPUS)
+        return;
+
+    if (wait_wfi) {
+        hv_wfi_exit[cpu] = true;
+        if (cpu == smp_id()) {
+            hv_write_hcr(mrs(HCR_EL2) | HCR_TWI);
+            sysop("isb");
+        }
+        return;
+    }
 
     printf("HV: Requesting exit of CPU#%d from the guest\n", cpu);
     hv_should_exit[cpu] = true;

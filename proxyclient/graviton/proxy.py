@@ -1154,8 +1154,8 @@ class GravitonProxy(Reloadable):
         return self.request(self.P_HV_MAP_VIRTIO, base, config)
     def virtio_put_buffer(self, base, qu, idx, length):
         return self.request(self.P_VIRTIO_PUT_BUFFER, base, qu, idx, length)
-    def hv_exit_cpu(self, cpu=-1):
-        return self.request(self.P_HV_EXIT_CPU, cpu)
+    def hv_exit_cpu(self, cpu=-1, wait_wfi=0):
+        return self.request(self.P_HV_EXIT_CPU, cpu, wait_wfi)
     def hv_add_time(self, time):
         return self.request(self.P_HV_ADD_TIME, time)
     def hv_sptm_init(self, trace_domains=0):

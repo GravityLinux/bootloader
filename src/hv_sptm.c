@@ -357,6 +357,9 @@ static u64 sptm_compute_hcr(const struct hv_sptm_vcpu *vcpu)
             hcr |= HCR_NV1;
     }
 
+    if (hv_wfi_exit[smp_id()])
+        hcr |= HCR_TWI;
+
     return hcr;
 }
 
@@ -422,7 +425,7 @@ static void sptm_apply_cpu_config(struct hv_sptm_vcpu *vcpu)
      *     so hv_exc.c must virtualize IPI_RR/IPI_SR and PMCR0 FIQ state.
      *   - Trap CTRR when iBoot pre-locks hardware CTRR.
      */
-    u64 hacr = HACR_TRAP_IPI | HACR_TRAP_PM;
+    u64 hacr = HACR_TRAP_IPI | HACR_TRAP_PM | HACR_TRAP_ACC;
     if (sptm_shadow_ctrr)
         hacr |= HACR_TRAP_CTRR;
     msr(HACR_EL2, hacr);
@@ -1430,6 +1433,18 @@ static bool sptm_handle_msr(struct exc_info *ctx, u64 iss)
                     ctx->regs[rt] = mrs(SYS_IMP_APL_AMX_CTL_EL2);
             } else {
                 msr(SYS_IMP_APL_AMX_CTL_EL2, rt < 31 ? ctx->regs[rt] : 0);
+            }
+            return true;
+        case SYSREG_ISS(sys_reg(3, 5, 15, 6, 2)): /* Cluster sleep control: do not power down HW cluster */
+            if (is_read && rt < 31)
+                ctx->regs[rt] = 0;
+            return true;
+        case SYSREG_ISS(sys_reg(3, 1, 15, 7, 4)): /* PMU state reg touched on CPU idle/offline */
+            if (is_read) {
+                if (rt < 31)
+                    ctx->regs[rt] = mrs(S3_1_C15_C7_4);
+            } else {
+                msr(S3_1_C15_C7_4, rt < 31 ? ctx->regs[rt] : 0);
             }
             return true;
         case SYSREG_ISS(sys_reg(3, 1, 15, 8, 2)): /* PMCR1_GL1 */

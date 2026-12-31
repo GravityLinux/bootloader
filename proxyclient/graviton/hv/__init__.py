@@ -714,10 +714,10 @@ class HV(Reloadable):
             if iss.Rt != 31:
                 value = ctx.regs[iss.Rt]
             self.log(f"Skip: msr {name}, x{iss.Rt} = {value:x}")
-            if value & 1:
+            if (value & 1) or ((value >> 24) & 3) == 3:
                 self.log("Guest is shutting down CPU")
                 self.p.hv_exit_cpu()
-                del self.started_cpus[self.ctx.cpu_id]
+                self.started_cpus.pop(self.ctx.cpu_id, None)
         elif enc in shadow:
             if iss.DIR == MSR_DIR.READ:
                 value = self.sysreg[self.ctx.cpu_id].setdefault(enc, 0)
@@ -1566,6 +1566,7 @@ class HV(Reloadable):
             self.map_hook(addr, 8, write=wh)
             self.add_tracer(irange(addr, 8), "CPU HACK", TraceMode.RESERVED)
 
+        _cpu_state_log_count = {}
         def cpu_state_rh(base, off, width):
             data = ret = self.p.read64(base + off)
             die = base // 0x20_0000_0000
@@ -1576,21 +1577,31 @@ class HV(Reloadable):
                     break
             else:
                 ret &= ~0xff
-            self.log(f"CPU STATE R {base:x}+{off:x}:{width} = 0x{data:x} -> 0x{ret:x}")
+            key = (base, ret & 0xff)
+            cnt = _cpu_state_log_count.get(key, 0)
+            if self.verbose or cnt < 3:
+                _cpu_state_log_count[key] = cnt + 1
+                self.log(f"CPU STATE R {base:x}+{off:x}:{width} = 0x{data:x} -> 0x{ret:x}")
             return ret
+
+        for cpu_node in list(self.adt["cpus"]):
+            if hasattr(cpu_node, "cpu_impl_reg"):
+                cpu_state = cpu_node.cpu_impl_reg[0] + 0x100
+                self.map_hook(cpu_state, 8, read=cpu_state_rh)
+                self.add_tracer(irange(cpu_state, 8), "CPU STATE HACK", TraceMode.RESERVED)
 
         def cpustart_wh(base, off, data, width):
             self.log(f"CPUSTART W {base:x}+{off:x}:{width} = 0x{data:x}")
-            if off >= 8:
+            if off == 0 and (data & (1 << self.ctx.cpu_id)):
+                self.p.hv_exit_cpu(self.ctx.cpu_id, 1)
+                self.started_cpus.pop(self.ctx.cpu_id, None)
+            elif off >= 8:
                 assert width == 32
                 die = base // 0x20_0000_0000
                 cluster = (off - 8) // 4
                 for i in range(32):
                     if data & (1 << i):
                         self.start_secondary(die, cluster, i)
-                        cpu_state = 0x210050100 | (die << 27) | (cluster << 24) | (i << 20)
-                        self.map_hook(cpu_state, 8, read=cpu_state_rh)
-                        self.add_tracer(irange(cpu_state, 8), "CPU STATE HACK", TraceMode.RESERVED)
 
         die_count = self.adt["/arm-io"].die_count if hasattr(self.adt["/arm-io"], "die-count") else 1
 
@@ -1735,6 +1746,13 @@ class HV(Reloadable):
                         pass
                     else:
                         adt_removed += 1
+
+        if self.u.cpu_features.m4_locked_sysregs:
+            # Disable P-core cluster power-down under the HV so XNU does not
+            # rail-gate ACC clusters while EL2 keeps the physical cores awake.
+            for cpu in list(self.adt["cpus"]):
+                if hasattr(cpu, "cluster_power_down"):
+                    del cpu.cluster_power_down
 
         if adt_candidates:
             print(
@@ -2216,7 +2234,7 @@ class HV(Reloadable):
         for cpu_node in list(self.adt["cpus"]):
             if cpu_node.state == "running":
                 break
-        self.started_cpus[cpu_node.cpu_id] = (getattr(cpu_node, "die_id", 0), cpu_node.cluster_id, cpu_node.cpu_id)
+        self.started_cpus[cpu_node.cpu_id] = (getattr(cpu_node, "die_id", 0), cpu_node.cluster_id, cpu_node.reg & 0xff)
         self.sysreg[cpu_node.cpu_id] = {}
         self.p.hv_start(entry, *args)
 

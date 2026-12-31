@@ -68,7 +68,7 @@ from graviton.hw.pmu import PMU
 iface = UartInterface()
 p = GravitonProxy(iface, debug=False)
 bootstrap_port(iface, p)
-u = ProxyUtils(p, heap_size=128 * 1024 * 1024)
+u = ProxyUtils(p, heap_size=64 * 1024 * 1024, graviton_heap=64 * 1024 * 1024)
 
 if not args.raw and u.cpu_features.m4_locked_sysregs and args.sptm is None:
     parser.error("--sptm is required to boot a Mach-O kernel on M4+ SoCs")

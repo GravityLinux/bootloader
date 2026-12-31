@@ -917,6 +917,9 @@ void mmu_init(void)
 
 static void mmu_secondary_setup(void)
 {
+    if (read_sctlr() & SCTLR_M)
+        return;
+
     mmu_configure();
     if (cpu_features->mmu_sprr)
         mmu_init_sprr();

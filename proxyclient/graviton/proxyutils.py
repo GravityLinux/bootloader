@@ -112,6 +112,22 @@ class ProxyUtils(Reloadable):
             "gl2": (self.proxy.gl2_call, REGION_RX_EL1),
             "gl1": (self.proxy.gl1_call, 0),
         }
+
+        # On M4+ with CTXR-D locked to EL2_INSIDE, secondary CPUs enforce
+        # CTXR-D on EL2 instruction fetches (L2 permission fault outside the
+        # window). Relocate code_buffer into spare space at the top of CTXR-D.
+        if getattr(self, "cpu_features", None) and self.cpu_features.m4_locked_sysregs:
+            try:
+                ctxr_ctl = self.mrs((3, 0, 11, 8, 7), silent=True)
+                if (ctxr_ctl & (1 << 63)) and (ctxr_ctl & 3) == 1:
+                    ctxr_lo = self.mrs((3, 0, 11, 8, 0), silent=True)
+                    ctxr_hi = self.mrs((3, 0, 11, 8, 1), silent=True)
+                    cand = (ctxr_hi - self.CODE_BUFFER_SIZE) & ~0x3fff
+                    min_safe = max(ctxr_lo, self.base + 0x400000, self.ba_addr + 0x10000)
+                    if cand >= min_safe and not (ctxr_lo <= self.code_buffer <= ctxr_hi - self.CODE_BUFFER_SIZE):
+                        self.code_buffer = cand
+            except ProxyError:
+                pass
         self._read = {
             8: lambda addr: self.proxy.read8(addr),
             16: lambda addr: self.proxy.read16(addr),

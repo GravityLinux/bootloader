@@ -539,7 +539,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             hv_write_hcr(request->args[0]);
             break;
         case P_HV_EXIT_CPU:
-            hv_exit_cpu(request->args[0]);
+            hv_exit_cpu(request->args[0], request->args[1] != 0);
             break;
         case P_HV_ADD_TIME:
             hv_add_time(request->args[0]);

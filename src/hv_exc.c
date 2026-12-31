@@ -104,6 +104,7 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, 
                 stolen_time += mrs(CNTPCT_EL0) - entry_time;
             break;
         case EXC_EXIT_GUEST:
+            __atomic_store_n(&hv_exiting, true, __ATOMIC_RELEASE);
             hv_rendezvous();
             spin_unlock(&bhl);
             hv_exit_guest(); // does not return
@@ -364,7 +365,8 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             if (is_read) {
                 regs[rt] = mrs(SYS_IMP_APL_CYC_OVRD);
             } else {
-                if (regs[rt] & (CYC_OVRD_DISABLE_WFI_RET | CYC_OVRD_FIQ_MODE_MASK))
+                if (regs[rt] & (CYC_OVRD_DISABLE_WFI_RET | CYC_OVRD_FIQ_MODE_MASK |
+                                CYC_OVRD_WFI_MODE_MASK))
                     return false;
                 msr(SYS_IMP_APL_CYC_OVRD, regs[rt]);
             }
@@ -486,6 +488,15 @@ void hv_exc_sync(struct exc_info *ctx, u64 *aspsr)
 {
     hv_wdt_breadcrumb('S');
     hv_get_context(ctx);
+
+    if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_WFI && !(FIELD_GET(ESR_ISS, ctx->esr) & 1) &&
+        hv_wfi_exit[smp_id()]) {
+        hv_wfi_exit[smp_id()] = false;
+        hv_should_exit[smp_id()] = true;
+        hv_write_hcr(mrs(HCR_EL2) & ~HCR_TWI);
+        sysop("isb");
+        hv_exit_guest();
+    }
 
     if (hv_sptm_active()) {
         u64 el2_aspsr = 0;

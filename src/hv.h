@@ -115,7 +115,9 @@ void hv_set_elr(u64 val);
 
 /* HV main */
 extern bool hv_should_exit[MAX_CPUS];
+extern bool hv_wfi_exit[MAX_CPUS];
 extern bool hv_started_cpus[MAX_CPUS];
+extern volatile bool hv_exiting;
 extern u64 hv_cpus_in_guest;
 extern int hv_pinned_cpu;
 extern int hv_want_cpu;
@@ -124,7 +126,7 @@ void hv_config_sme(bool verbose);
 void hv_init(void);
 void hv_start(void *entry, u64 regs[4]);
 void hv_start_secondary(int cpu, void *entry, u64 regs[4]);
-void hv_exit_cpu(int cpu);
+void hv_exit_cpu(int cpu, bool wait_wfi);
 void hv_rendezvous(void);
 bool hv_switch_cpu(int cpu);
 void hv_pin_cpu(int cpu);

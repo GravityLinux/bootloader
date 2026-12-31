@@ -30,10 +30,14 @@ def _mm_bounds(hv, name):
     mm = hv.adt["chosen"]["memory-map"]
     raw = mm._properties.get(name)
     if isinstance(raw, bytes) and len(raw) == 16:
-        return struct.unpack("<2Q", raw)
-    if isinstance(raw, (list, tuple)) and len(raw) == 2:
-        return raw[0], raw[1]
-    return None
+        addr, sz = struct.unpack("<2Q", raw)
+    elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+        addr, sz = raw[0], raw[1]
+    else:
+        return None
+    if sz == 0 or addr == 0xffffffffffffffff:
+        return None
+    return addr, sz
 
 def _seg_range(segs, vmin, names):
     matched = [s for s in segs if s.segname in names]
@@ -190,6 +194,16 @@ def load_sptm_stack(hv, kernel_stream, sptm_path, txm_path=None, exclave_paths=N
       -> CL4-(rw,le,dummypage,catalogs) -> TXM-(rw,le) -> SEPFW -> preoslog -> BootArgs
     """
     hv.xnu_mode = True
+    pos = kernel_stream.tell()
+    magic = kernel_stream.read(4)
+    kernel_stream.seek(pos)
+    if magic != b"\xcf\xfa\xed\xfe":
+        raw_kc = kernel_stream.read()
+        fourcc, kc_payload = hv._maybe_unwrap_im4p(raw_kc)
+        if fourcc:
+            print(f"[sptm] Unwrapped KernelCache ({fourcc}, 0x{len(kc_payload):x} bytes)")
+        kc_payload = _maybe_decompress_lzfse(kc_payload)
+        kernel_stream = io.BytesIO(kc_payload)
     hv.macho = kc_macho = MachO(kernel_stream)
     if "com.apple.kernel" in kc_macho.subfiles:
         kc_macho.add_fileset_symbols("com.apple.kernel")
@@ -339,6 +353,15 @@ def load_sptm_stack(hv, kernel_stream, sptm_path, txm_path=None, exclave_paths=N
         _set_mm_region(hv, "CL4-entry", cl4_entry, 0)
         _set_mm_region(hv, "CL4-virt", cl4_virt, 0)
         cl4_deferred = (bundle, cl4_rx_pa, rw_off, le_off, trustcache_path, catalog_path)
+    else:
+        # Non-Exclave M4+ targets (e.g. T6041) still validate CL4-rx / CTXR-B
+        # bounds in SPTM cold boot; provide a 1-page dummy CL4-rx slot.
+        cl4_dummy_pa = cursor
+        hv.p.memset8(cl4_dummy_pa, 0, 0x4000)
+        _set_mm_region(hv, "CL4-rx", cl4_dummy_pa, 0x4000)
+        cursor += 0x4000
+        for prop in ("CL4-ro", "CL4-rm", "CL4-rs", "CL4-bx"):
+            _set_mm_region(hv, prop, cursor, 0)
 
     # 5. DeviceTree immediately after CL4-ro
     hv.adt_base = cursor
@@ -402,6 +425,36 @@ def load_sptm_stack(hv, kernel_stream, sptm_path, txm_path=None, exclave_paths=N
         cursor = _load_exclave_tail(hv, 
             cursor, bundle, cl4_rx_pa, rw_off, le_off, trustcache_path, catalog_path
         )
+    else:
+        for prop in ("CL4", "CL4-rw", "CL4-le", "CL4-dummypage", "CL4-entry", "CL4-virt"):
+            _set_mm_region(hv, prop, cursor, 0)
+
+    # SPTM always requires /chosen/hibernation keys (including key-exclave) even
+    # on non-Exclave targets such as T6041.
+    chosen = hv.adt["chosen"]
+    try:
+        hib = chosen["hibernation"]
+    except KeyError:
+        hib = ADTNode(path="/chosen/", parent=chosen)
+        hib._properties["name"] = "hibernation"
+        chosen._children.append(hib)
+    hib_keys = {
+        "key-exclave": 32,
+        "key-sptm-ctrr": 48,
+        "key-sptm-rw": 48,
+        "key-sptm-data": 48,
+        "key-sptm": 48,
+        "key-xnu-ctrr": 48,
+        "key-xnu-rw": 48,
+        "key-xnu-data": 48,
+        "key-xnu": 48,
+        "key-txm": 48,
+        "key-cl4": 48,
+    }
+    for hkey, hsz in hib_keys.items():
+        if hkey not in hib._properties:
+            hib._properties[hkey] = secrets.token_bytes(hsz)
+            hib._types.pop(hkey, None)
 
     # 9. TXM mutable segments (rw, le)
     if txm_rw_segs is not None and len(txm_rw_blob) > 0:
@@ -559,35 +612,11 @@ def _load_exclave_tail(hv, cursor, bundle, cl4_rx_pa, rw_off, le_off, trustcache
     emisc._properties["bootargstring"] = hv.tba.cmdline.encode("ascii") + b"\x00"
     emisc._types.pop("bootargstring", None)
 
-    try:
-        hib = chosen["hibernation"]
-    except KeyError:
-        hib = ADTNode(path="/chosen/", parent=chosen)
-        hib._properties["name"] = "hibernation"
-        chosen._children.append(hib)
-    hib_keys = {
-        "key-exclave": 32,
-        "key-sptm-ctrr": 48,
-        "key-sptm-rw": 48,
-        "key-sptm-data": 48,
-        "key-sptm": 48,
-        "key-xnu-ctrr": 48,
-        "key-xnu-rw": 48,
-        "key-xnu-data": 48,
-        "key-xnu": 48,
-        "key-txm": 48,
-        "key-cl4": 48,
-    }
-    for hkey, hsz in hib_keys.items():
-        if hkey not in hib._properties:
-            hib._properties[hkey] = secrets.token_bytes(hsz)
-            hib._types.pop(hkey, None)
-
     return cursor
 
 
 def install_amcc_ctrr_hooks(hv):
-    """Shadow AMCC CTRR-A/B/C/D MMIO regs across all planes to match guest CTRR."""
+    """Shadow AMCC CTRR-A/B/C/D MMIO regs across all apertures/planes to match guest CTRR."""
     try:
         amcc = hv.adt["chosen"]["lock-regs"]["amcc"]
     except KeyError:
@@ -597,49 +626,60 @@ def install_amcc_ctrr_hooks(hv):
     cl4_rx = _mm_bounds(hv, "CL4-rx")
     sptm_rx = _mm_bounds(hv, "SPTM-rx")
     txm_ro = _mm_bounds(hv, "TXM-ro")
-    if not (cl4_rx and sptm_rx and txm_ro):
+    if not (sptm_rx and txm_ro):
         return
 
     ctrr_a_lo = (txm_ro[0] - dram_base) >> 14
     ctrr_a_hi = (sptm_rx[0] + sptm_rx[1] - 0x4000 - dram_base) >> 14
-    ctrr_c_lo = (cl4_rx[0] - dram_base) >> 14
-    ctrr_c_hi = (sptm_rx[0] + sptm_rx[1] - 0x4000 - dram_base) >> 14
+    if cl4_rx:
+        ctrr_c_lo = (cl4_rx[0] - dram_base) >> 14
+        ctrr_c_hi = (sptm_rx[0] + sptm_rx[1] - 0x4000 - dram_base) >> 14
+    else:
+        ctrr_c_lo = 0
+        ctrr_c_hi = 0
 
-    ap_base = amcc.aperture_phys_addr
+    raw_ap = amcc.aperture_phys_addr
+    if isinstance(raw_ap, int):
+        apertures = [raw_ap]
+    elif isinstance(raw_ap, bytes):
+        apertures = list(struct.unpack(f"<{len(raw_ap) // 8}Q", raw_ap))
+    else:
+        apertures = list(raw_ap)
     plane_count = amcc.plane_count
     plane_stride = amcc.plane_stride
     hv._amcc_ctrr_shadow = {}
 
-    for pl in range(plane_count):
-        reg_base = ap_base + pl * plane_stride + 0xaa0
-        regs = {
-            0x00: ctrr_a_lo, 0x10: ctrr_a_hi, 0x20: 1, 0x30: 1, 0x40: 1,  # CTRR-A
-            0x04: ctrr_a_lo, 0x14: ctrr_a_hi, 0x24: 1, 0x34: 1, 0x44: 1,  # CTRR-B
-            0x08: ctrr_c_lo, 0x18: ctrr_c_hi, 0x28: 0, 0x38: 0, 0x48: 0,  # CTRR-C (unlocked until post-cL4)
-            0x0c: 0,         0x1c: 0,         0x2c: 0, 0x3c: 0, 0x4c: 0,  # CTRR-D
-        }
-        hv._amcc_ctrr_shadow[pl] = regs
+    for ap_idx, ap_base in enumerate(apertures):
+        for pl in range(plane_count):
+            reg_base = ap_base + pl * plane_stride + 0xaa0
+            regs = {
+                0x00: ctrr_a_lo, 0x10: ctrr_a_hi, 0x20: 1, 0x30: 1, 0x40: 1,  # CTRR-A
+                0x04: ctrr_a_lo, 0x14: ctrr_a_hi, 0x24: 1, 0x34: 1, 0x44: 1,  # CTRR-B
+                0x08: ctrr_c_lo, 0x18: ctrr_c_hi, 0x28: 0, 0x38: 0, 0x48: 0,  # CTRR-C (unlocked until post-cL4)
+                0x0c: 0,         0x1c: 0,         0x2c: 0, 0x3c: 0, 0x4c: 0,  # CTRR-D
+            }
+            hv._amcc_ctrr_shadow[(ap_idx, pl)] = regs
 
-        def mk_amcc_hooks(rdict):
-            def rh(base, off, width):
-                v = rdict.get(off, 0)
-                if width == 64:
-                    v |= rdict.get(off + 4, 0) << 32
-                return v
+            def mk_amcc_hooks(rdict):
+                def rh(base, off, width):
+                    v = rdict.get(off, 0)
+                    if width == 64:
+                        v |= rdict.get(off + 4, 0) << 32
+                    return v
 
-            def wh(base, off, data, width):
-                if isinstance(data, list):
-                    data = data[0]
-                rdict[off] = data & 0xffffffff
-                if width == 64:
-                    rdict[off + 4] = (data >> 32) & 0xffffffff
+                def wh(base, off, data, width):
+                    if isinstance(data, list):
+                        data = data[0]
+                    rdict[off] = data & 0xffffffff
+                    if width == 64:
+                        rdict[off + 4] = (data >> 32) & 0xffffffff
 
-            return rh, wh
+                return rh, wh
 
-        rh, wh = mk_amcc_hooks(regs)
-        hv.map_hook(reg_base, 0x50, read=rh, write=wh)
-        hv.add_tracer(irange(reg_base, 0x50), f"AMCC_CTRR_P{pl}", TraceMode.RESERVED)
-    print(f"[sptm] Hooked AMCC CTRR across {plane_count} planes @ 0x{ap_base:x} "
+            rh, wh = mk_amcc_hooks(regs)
+            hv.map_hook(reg_base, 0x50, read=rh, write=wh)
+            hv.add_tracer(irange(reg_base, 0x50), f"AMCC_CTRR_A{ap_idx}P{pl}", TraceMode.RESERVED)
+    print(f"[sptm] Hooked AMCC CTRR across {len(apertures)} apertures x {plane_count} planes "
           f"(CTRR-A=[0x{ctrr_a_lo:x}..0x{ctrr_a_hi:x}], CTRR-C=[0x{ctrr_c_lo:x}..0x{ctrr_c_hi:x}])")
 
 def seed_ctrr_shadows(hv):
@@ -662,11 +702,12 @@ def seed_ctrr_shadows(hv):
 
     # ACC-CTXR-A/B/C/D config & bounds expected by SPTM cold-boot validation:
     #   A (C4_2/3, C7_2/3, C8_4): SPTM-rx
-    #   B (C4_4/5, C7_4/5, C8_5): CL4-rx
+    #   B (C4_4/5, C7_4/5, C8_5): CL4-rx (when Exclaves are present)
     #   C (C4_6/7, C7_6/7, C8_6): TXM-rx..TXM-bx
     #   D (C5_0/1, C8_0/1, C8_7): BootKC-rx..BootKC-bx
     hv.p.hv_sptm_seed_ctrr(0, 8, 4, 0xc000000000aa019a)
-    hv.p.hv_sptm_seed_ctrr(0, 8, 5, 0xc0000000009a02aa)
+    if cl4_rx:
+        hv.p.hv_sptm_seed_ctrr(0, 8, 5, 0xc0000000009a02aa)
     hv.p.hv_sptm_seed_ctrr(0, 8, 6, 0xc000000000aa026a)
     hv.p.hv_sptm_seed_ctrr(0, 8, 7, 0xc000000000aa02a9)
 
