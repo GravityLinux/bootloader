@@ -4,6 +4,7 @@
 
 #include "adt.h"
 #include "asc.h"
+#include "pmgr.h"
 #include "sep.h"
 #include "types.h"
 #include "utils.h"
@@ -72,4 +73,72 @@ size_t sep_get_random(void *buffer, size_t len)
     }
 
     return done;
+}
+
+static void sep_nack_if_needed(asc_dev_t *asc, u64 m0)
+{
+    u32 ep = FIELD_GET(SEP_MSG_EP, m0);
+    u32 tag = (u32)((m0 >> 8) & 0xffULL);
+    u32 op = FIELD_GET(SEP_MSG_CMD, m0);
+    if (ep >= 0x10U && op != 0x1dU && op != 0x1eU && op != 0x1fU) {
+        /* Strict read-only NACK (EINVAL) so SEP never writes NVRAM/xarm */
+        u64 bank = (m0 >> 40) & 1ULL;
+        struct asc_message nack = {
+            .msg0 = (u64)ep | ((u64)tag << 8) | (0x16ULL << 16) | (bank << 40),
+            .msg1 = 0,
+        };
+        asc_send(asc, &nack);
+    }
+}
+
+void sep_suspend(void)
+{
+    uintptr_t ps = pmgr_get_device_addr(0, "SEP");
+    if (!ps || pmgr_ps_is_off(ps))
+        return;
+
+    asc_dev_t *asc = asc_init("/arm-io/sep");
+    if (!asc)
+        return;
+
+    struct asc_message rx;
+    for (int i = 0; i < 64 && asc_recv(asc, &rx); i++)
+        sep_nack_if_needed(asc, rx.msg0);
+
+    struct asc_message sleep_req = {.msg0 = 0x020c0800ULL, .msg1 = 0}; /* cntl Sleep 0x0C */
+    asc_send(asc, &sleep_req);
+
+    bool got_ack = false;
+    u64 timeout = timeout_calculate(1000000);
+    while (!timeout_expired(timeout)) {
+        if (asc_recv(asc, &rx)) {
+            u32 ep = FIELD_GET(SEP_MSG_EP, rx.msg0);
+            u32 tag = (u32)((rx.msg0 >> 8) & 0xffULL);
+            u32 op = FIELD_GET(SEP_MSG_CMD, rx.msg0);
+            if (ep == 0U && tag == 0x08U && (op == 0x0cU || op == 0x0fU || op == 0x10U)) {
+                got_ack = true;
+                break;
+            }
+            sep_nack_if_needed(asc, rx.msg0);
+        }
+    }
+
+    if (got_ack) {
+        u64 settle = timeout_calculate(25000);
+        while (!timeout_expired(settle)) {
+            if (asc_recv(asc, &rx))
+                sep_nack_if_needed(asc, rx.msg0);
+        }
+    }
+    asc_mbox_clear_i2a(asc);
+    asc_free(asc);
+}
+
+void sep_resume(void)
+{
+    uintptr_t ps = pmgr_get_device_addr(0, "SEP");
+    if (ps) {
+        clear32(ps, PMGR_DEV_DISABLE);
+        sysop("dsb sy");
+    }
 }

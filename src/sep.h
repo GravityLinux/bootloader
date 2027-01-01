@@ -8,5 +8,7 @@
 
 int sep_init(void);
 size_t sep_get_random(void *buffer, size_t len);
+void sep_suspend(void);
+void sep_resume(void);
 
 #endif
