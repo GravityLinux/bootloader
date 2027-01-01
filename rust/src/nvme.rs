@@ -7,9 +7,11 @@ use fatfs::SeekFrom;
 
 extern "C" {
     pub(crate) fn nvme_read(nsid: u32, lba: u64, buffer: *mut c_void) -> bool;
+    pub(crate) fn nvme_write(nsid: u32, lba: u64, buffer: *const c_void) -> bool;
+    pub(crate) fn nvme_flush(nsid: u32) -> bool;
 }
 
-const SECTOR_SIZE: usize = 4096;
+pub(crate) const SECTOR_SIZE: usize = 4096;
 
 pub type Error = ();
 
@@ -20,6 +22,26 @@ pub(crate) fn alloc_sector_buf() -> Box<SectorBuffer> {
     let p: Box<SectorBuffer> = unsafe { Box::new_zeroed().assume_init() };
     debug_assert_eq!(0, p.0.as_ptr().align_offset(4096));
     p
+}
+
+pub(crate) fn read_sector(nsid: u32, lba: u64, buf: &mut SectorBuffer) -> Result<(), Error> {
+    if !unsafe { nvme_read(nsid, lba, buf.0.as_mut_ptr() as *mut c_void) } {
+        println!("nvme_read({}, {}) failed", nsid, lba);
+        return Err(());
+    }
+    Ok(())
+}
+
+pub(crate) fn write_sector_and_flush(nsid: u32, lba: u64, buf: &SectorBuffer) -> Result<(), Error> {
+    if !unsafe { nvme_write(nsid, lba, buf.0.as_ptr() as *const c_void) } {
+        println!("nvme_write({}, {}) failed", nsid, lba);
+        return Err(());
+    }
+    if !unsafe { nvme_flush(nsid) } {
+        println!("nvme_flush({}) failed", nsid);
+        return Err(());
+    }
+    Ok(())
 }
 
 pub struct NVMEStorage {

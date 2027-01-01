@@ -3,6 +3,7 @@
 #include "adt.h"
 #include "assert.h"
 #include "malloc.h"
+#include "memory.h"
 #include "nvme.h"
 #include "pmgr.h"
 #include "rtkit.h"
@@ -571,6 +572,32 @@ bool nvme_read(u32 nsid, u64 lba, void *buffer)
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_CMD_READ;
+    cmd.nsid = nsid;
+    cmd.prp1 = (u64)buffer_addr;
+    cmd.cdw10 = lba;
+    cmd.cdw11 = lba >> 32;
+    cmd.cdw12 = 0; // #blocks, 0-based -> 1 block a 4096 bytes
+
+    return nvme_exec_command(&ioq, &cmd, NULL);
+}
+
+bool nvme_write(u32 nsid, u64 lba, const void *buffer)
+{
+    struct nvme_command cmd;
+    u64 buffer_addr = (u64)buffer;
+
+    if (!nvme_initialized)
+        return false;
+
+    /* no need for 16K alignment here since the NVME page size is 4k */
+    if (buffer_addr & (SZ_4K - 1))
+        return false;
+
+    dc_cvac_range((void *)buffer_addr, SZ_4K);
+    dma_wmb();
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_CMD_WRITE;
     cmd.nsid = nsid;
     cmd.prp1 = (u64)buffer_addr;
     cmd.cdw10 = lba;
