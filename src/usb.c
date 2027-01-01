@@ -601,6 +601,28 @@ void usb_iodev_shutdown_unused(void)
     }
 }
 
+#define USB_MAX_ATC_DOMAINS 4
+
+void usb_suspend(void)
+{
+    usb_iodev_shutdown_unused();
+
+    for (u32 i = 0; i < USB_MAX_ATC_DOMAINS; i++) {
+        char common[24], usb[24], aon[24];
+        snprintf(common, sizeof(common), "ATC%u_COMMON", i);
+        snprintf(usb, sizeof(usb), "ATC%u_USB", i);
+        snprintf(aon, sizeof(aon), "ATC%u_USB_AON", i);
+        uintptr_t cps = pmgr_get_device_addr(0, common);
+        uintptr_t ups = pmgr_get_device_addr(0, usb);
+        uintptr_t aps = pmgr_get_device_addr(0, aon);
+        if (!cps || !ups || !aps)
+            break;
+        pmgr_ps_lower(ups);
+        pmgr_ps_lower(cps);
+        pmgr_ps_lower(aps);
+    }
+}
+
 void usb_iodev_vuart_setup(iodev_id_t iodev)
 {
     if (iodev < IODEV_USB0 || iodev >= IODEV_USB0 + USB_IODEV_COUNT)
