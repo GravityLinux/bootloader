@@ -62,6 +62,7 @@ static char expect_compatible[256];
 static struct kernel_header *kernel = NULL;
 static void *fdt = NULL;
 static char *chainload_spec = NULL;
+static char *ab_state_spec = NULL;
 
 static void *load_one_payload(void *start, size_t size);
 
@@ -186,7 +187,7 @@ static void *load_kernel(void *p, size_t size)
 
 #define IS_VAR(x) !strncmp((char *)*p, x, strlen(x))
 
-#define MAX_CHOSEN_VARS 16
+#define MAX_CHOSEN_VARS 24
 
 #ifdef CHAINLOADING
 static size_t chosen_cnt = 1;
@@ -222,6 +223,8 @@ static bool check_var(u8 **p)
             chosen[chosen_cnt++] = (char *)*p;
     } else if (IS_VAR("chainload=")) {
         chainload_spec = val;
+    } else if (IS_VAR("ab_state=")) {
+        ab_state_spec = val;
     } else if (IS_VAR("display=")) {
         display_configure(val);
     } else if (IS_VAR("mitigations=")) {
@@ -348,7 +351,7 @@ int payload_run(void)
     }
 
     if (chainload_spec) {
-        return chainload_load(chainload_spec, chosen, chosen_cnt);
+        return chainload_load(chainload_spec, ab_state_spec, chosen, chosen_cnt);
     }
 
     if (kernel && fdt) {

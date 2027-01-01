@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::println;
+use alloc::vec::Vec;
 use core::convert::TryInto;
 use core::result::Result;
 use fatfs::{Read, Seek};
@@ -64,6 +65,7 @@ impl TableHeader {
     }
 }
 
+#[derive(Clone)]
 pub struct PartitionEntry {
     bytes: [u8; Self::SIZE],
 }
@@ -92,6 +94,15 @@ impl PartitionEntry {
     }
     pub fn get_ending_lba(&self) -> u64 {
         u64::from_le_bytes(self.bytes[40..48].try_into().unwrap())
+    }
+    pub fn num_sectors(&self) -> u64 {
+        let start = self.get_starting_lba();
+        let end = self.get_ending_lba();
+        if end < start {
+            0
+        } else {
+            (end - start).saturating_add(1)
+        }
     }
     pub fn get_attributes(&self) -> u64 {
         u64::from_le_bytes(self.bytes[48..56].try_into().unwrap())
@@ -140,6 +151,20 @@ impl<IO: fatfs::ReadWriteSeek> GPT<IO> {
             }
         }
         Ok(None)
+    }
+
+    pub fn find_all_by_type_guid(
+        &mut self,
+        type_guid: Uuid,
+    ) -> Result<Vec<PartitionEntry>, Error<IO::Error>> {
+        let mut found = Vec::new();
+        for i in 0..self.count() {
+            let part = self.index(i)?;
+            if part.get_type_guid() == type_guid {
+                found.push(part);
+            }
+        }
+        Ok(found)
     }
 
     pub fn dump(&mut self) {

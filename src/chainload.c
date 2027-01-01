@@ -16,7 +16,18 @@
 #include "xnuboot.h"
 
 #ifdef CHAINLOADING
-int rust_load_image(const char *spec, void **image, size_t *size);
+struct chainload_ab_info {
+    u8 active;
+    u8 slot;
+    u8 confirmed;
+    u8 tries_left;
+    u8 rolled_back;
+    u8 _reserved[3];
+    char part_uuid[37];
+};
+
+int rust_load_image_ab(const char *spec, const char *ab_state_spec, void **image, size_t *size,
+                       struct chainload_ab_info *ab_info);
 #endif
 
 extern u8 _chainload_stub_start[];
@@ -149,10 +160,11 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
 
 #ifdef CHAINLOADING
 
-int chainload_load(const char *spec, char **vars, size_t var_cnt)
+int chainload_load(const char *spec, const char *ab_state_spec, char **vars, size_t var_cnt)
 {
     void *image;
     size_t size;
+    struct chainload_ab_info ab_info = {0};
     int ret;
 
     if (!nvme_init()) {
@@ -160,19 +172,56 @@ int chainload_load(const char *spec, char **vars, size_t var_cnt)
         return -1;
     }
 
-    ret = rust_load_image(spec, &image, &size);
+    ret = rust_load_image_ab(spec, ab_state_spec, &image, &size, &ab_info);
     nvme_shutdown();
     if (ret < 0)
         return ret;
 
-    return chainload_image(image, size, vars, var_cnt);
+    if (!ab_info.active)
+        return chainload_image(image, size, vars, var_cnt);
+
+    char var_slot[48];
+    char var_confirmed[48];
+    char var_tries[48];
+    char var_partuuid[96];
+    char var_rollback[48];
+
+    snprintf(var_slot, sizeof(var_slot), "chosen.gravity,boot-slot=%s", ab_info.slot ? "b" : "a");
+    snprintf(var_confirmed, sizeof(var_confirmed), "chosen.gravity,boot-slot-confirmed=%u",
+             ab_info.confirmed ? 1 : 0);
+    snprintf(var_tries, sizeof(var_tries), "chosen.gravity,boot-slot-tries=%u", ab_info.tries_left);
+    snprintf(var_partuuid, sizeof(var_partuuid), "chosen.gravity,boot-partuuid=%s",
+             ab_info.part_uuid);
+
+    char **all_vars = malloc((var_cnt + 5) * sizeof(char *));
+    if (!all_vars)
+        return chainload_image(image, size, vars, var_cnt);
+
+    for (size_t i = 0; i < var_cnt; i++)
+        all_vars[i] = vars[i];
+
+    size_t total = var_cnt;
+    all_vars[total++] = var_slot;
+    all_vars[total++] = var_confirmed;
+    all_vars[total++] = var_tries;
+    if (ab_info.part_uuid[0])
+        all_vars[total++] = var_partuuid;
+    if (ab_info.rolled_back) {
+        snprintf(var_rollback, sizeof(var_rollback), "chosen.gravity,boot-rollback=1");
+        all_vars[total++] = var_rollback;
+    }
+
+    ret = chainload_image(image, size, all_vars, total);
+    free(all_vars);
+    return ret;
 }
 
 #else
 
-int chainload_load(const char *spec, char **vars, size_t var_cnt)
+int chainload_load(const char *spec, const char *ab_state_spec, char **vars, size_t var_cnt)
 {
     UNUSED(spec);
+    UNUSED(ab_state_spec);
     UNUSED(vars);
     UNUSED(var_cnt);
 
