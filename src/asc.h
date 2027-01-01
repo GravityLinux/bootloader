@@ -14,6 +14,7 @@ typedef struct asc_dev asc_dev_t;
 
 asc_dev_t *asc_init(const char *path);
 void asc_free(asc_dev_t *asc);
+void asc_mbox_clear_i2a(asc_dev_t *asc);
 
 int asc_get_iop_node(asc_dev_t *asc);
 
