@@ -14,8 +14,11 @@ typedef struct spmi_dev spmi_dev_t;
 
 spmi_dev_t *spmi_init(const char *adt_node);
 void spmi_shutdown(spmi_dev_t *dev);
+bool spmi_is_gen4(spmi_dev_t *dev);
+void spmi_rearm_wake(void);
 
 int spmi_reg0_write(spmi_dev_t *dev, u8 addr, u8 value);
+int spmi_read(spmi_dev_t *dev, u8 addr, u8 reg, u8 *value);
 
 int spmi_ext_read(spmi_dev_t *dev, u8 addr, u8 reg, u8 *bfr, size_t len);
 int spmi_ext_write(spmi_dev_t *dev, u8 addr, u8 reg, const u8 *bfr, size_t len);
