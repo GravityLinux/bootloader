@@ -170,6 +170,7 @@ OBJECTS := \
 	pmgr.o \
 	pmu.o \
 	proxy.o \
+	psci.o \
 	ringbuffer.o \
 	rtkit.o \
 	s2r.o \
