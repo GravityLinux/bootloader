@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "adt.h"
+#include "cpu_regs.h"
 #include "malloc.h"
+#include "memory.h"
+#include "pmgr.h"
 #include "sart.h"
-#include "string.h"
 #include "utils.h"
 
 struct sart_dev {
@@ -330,4 +332,112 @@ bool sart_remove_allowed_region(sart_dev_t *sart, void *paddr, size_t sz)
 
     printf("sart: could not find entry to be removed\n");
     return false;
+}
+
+static struct {
+    uintptr_t base;
+    uintptr_t pwr_reg;
+    u32 max_entries;
+    u32 paddr_off;
+    u32 size_off;
+    bool has_size;
+    u32 config[APPLE_SART4_MAX_ENTRIES];
+    u32 paddr[APPLE_SART4_MAX_ENTRIES];
+    u32 size[APPLE_SART4_MAX_ENTRIES];
+    bool valid;
+} sart_saved;
+
+void sart_save(void)
+{
+    if (sart_saved.valid || !adt)
+        return;
+    uintptr_t ans_ps = pmgr_get_device_addr(0, "ANS");
+    if (ans_ps && !pmgr_ps_is_active(ans_ps))
+        return;
+
+    int path[8];
+    int node = adt_path_offset_trace(adt, "/arm-io/sart-ans", path);
+    if (node < 0)
+        return;
+
+    u64 base = 0;
+    if (adt_get_reg(adt, path, "reg", 0, &base, NULL) < 0)
+        return;
+
+    const u32 *sart_version = adt_getprop(adt, node, "sart-version", NULL);
+    u32 version;
+    if (sart_version) {
+        version = *sart_version;
+    } else if (adt_is_compatible(adt, node, "sart,t8015")) {
+        version = 0;
+    } else {
+        return;
+    }
+
+    switch (version) {
+        case 0:
+        case 2:
+            sart_saved.max_entries = APPLE_SART_MAX_ENTRIES;
+            sart_saved.paddr_off = APPLE_SART2_PADDR(0);
+            sart_saved.has_size = false;
+            break;
+        case 3:
+            sart_saved.max_entries = APPLE_SART_MAX_ENTRIES;
+            sart_saved.paddr_off = APPLE_SART3_PADDR(0);
+            sart_saved.size_off = APPLE_SART3_SIZE(0);
+            sart_saved.has_size = true;
+            break;
+        case 4:
+            sart_saved.max_entries = APPLE_SART4_MAX_ENTRIES;
+            sart_saved.paddr_off = APPLE_SART4_PADDR(0);
+            sart_saved.size_off = APPLE_SART4_SIZE(0);
+            sart_saved.has_size = true;
+            break;
+        default:
+            return;
+    }
+
+    sart_saved.base = base;
+    u64 pwr_base = 0;
+    u32 pwr_off = 0;
+    if (adt_get_reg(adt, path, "reg", 2, &pwr_base, NULL) == 0 &&
+        ADT_GETPROP(adt, node, "sart-power-reg-offset", &pwr_off) == sizeof(pwr_off))
+        sart_saved.pwr_reg = pwr_base + pwr_off;
+
+    for (u32 i = 0; i < sart_saved.max_entries; i++) {
+        sart_saved.config[i] = read32(base + 4 * i);
+        sart_saved.paddr[i] = read32(base + sart_saved.paddr_off + 4 * i);
+        if (sart_saved.has_size)
+            sart_saved.size[i] = read32(base + sart_saved.size_off + 4 * i);
+    }
+    sart_saved.valid = true;
+
+    dc_civac_range(&sart_saved, sizeof(sart_saved));
+    sysop("dsb sy");
+}
+
+void sart_restore(void)
+{
+    if (!sart_saved.valid)
+        return;
+
+    uintptr_t base = sart_saved.base;
+    for (u32 i = 0; i < sart_saved.max_entries; i++) {
+        u32 cfg = sart_saved.config[i];
+        if (cfg) {
+            write32(base + sart_saved.paddr_off + 4 * i, sart_saved.paddr[i]);
+            if (sart_saved.has_size)
+                write32(base + sart_saved.size_off + 4 * i, sart_saved.size[i]);
+            write32(base + 4 * i, cfg);
+        } else {
+            write32(base + 4 * i, 0U);
+            write32(base + sart_saved.paddr_off + 4 * i, 0U);
+            if (sart_saved.has_size)
+                write32(base + sart_saved.size_off + 4 * i, 0U);
+        }
+    }
+
+    if (sart_saved.pwr_reg)
+        write32(sart_saved.pwr_reg, 1U);
+    sysop("dsb sy");
 }

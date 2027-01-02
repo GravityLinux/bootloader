@@ -13,4 +13,11 @@ void sart_free(sart_dev_t *asc);
 bool sart_add_allowed_region(sart_dev_t *sart, void *paddr, size_t sz);
 bool sart_remove_allowed_region(sart_dev_t *sart, void *paddr, size_t sz);
 
+/*
+ * Save and restore /arm-io/sart-ans entries and its power register across full
+ * SoC sleep (discovered from ADT).
+ */
+void sart_save(void);
+void sart_restore(void);
+
 #endif
