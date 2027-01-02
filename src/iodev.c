@@ -14,7 +14,7 @@
     } while (0)
 #endif
 
-#define CONSOLE_BUFFER_SIZE 8192
+#define CONSOLE_BUFFER_SIZE 32768
 
 extern struct iodev iodev_uart;
 extern struct iodev iodev_dockchannel_uart;
