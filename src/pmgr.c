@@ -7,19 +7,7 @@
 #include "types.h"
 #include "utils.h"
 
-#define PMGR_RESET        BIT(31)
-#define PMGR_AUTO_ENABLE  BIT(28)
-#define PMGR_PS_AUTO      GENMASK(27, 24)
-#define PMGR_PARENT_OFF   BIT(11)
-#define PMGR_DEV_DISABLE  BIT(10)
-#define PMGR_WAS_CLKGATED BIT(9)
-#define PMGR_WAS_PWRGATED BIT(8)
-#define PMGR_PS_ACTUAL    GENMASK(7, 4)
-#define PMGR_PS_TARGET    GENMASK(3, 0)
-
 #define PMGR_POLL_TIMEOUT 10000
-
-#define PMGR_FLAG_VIRTUAL 0x10
 
 struct pmgr_device {
     u8 flags;
@@ -94,6 +82,81 @@ int pmgr_set_mode(uintptr_t addr, u8 target_mode)
     }
 
     return 0;
+}
+
+static void pmgr_ps_wait(uintptr_t addr, u8 target)
+{
+    sysop("dsb sy");
+    for (int t = 0; t < 200000; t++) {
+        u32 rv = read32(addr);
+        if (FIELD_GET(PMGR_PS_ACTUAL, rv) == target && !(rv & PMGR_BUSY))
+            return;
+    }
+}
+
+bool pmgr_ps_is_active(uintptr_t addr)
+{
+    return FIELD_GET(PMGR_PS_ACTUAL, read32(addr)) == PMGR_PS_ACTIVE;
+}
+
+bool pmgr_ps_is_off(uintptr_t addr)
+{
+    return FIELD_GET(PMGR_PS_ACTUAL, read32(addr)) == PMGR_PS_PWRGATE;
+}
+
+void pmgr_ps_lower(uintptr_t addr)
+{
+    u32 v = read32(addr);
+    if (FIELD_GET(PMGR_PS_ACTUAL, v) == PMGR_PS_PWRGATE &&
+        FIELD_GET(PMGR_PS_TARGET, v) == PMGR_PS_PWRGATE)
+        return;
+
+    if (v & PMGR_AUTO_ENABLE) {
+        write32(addr, v & ~(PMGR_AUTO_ENABLE | PMGR_WAS_CLKGATED | PMGR_WAS_PWRGATED));
+        sysop("dsb sy");
+        (void)read32(addr);
+        v = read32(addr);
+    }
+    write32(addr, (v & ~PMGR_PS_TARGET) | PMGR_WAS_CLKGATED | PMGR_WAS_PWRGATED);
+    pmgr_ps_wait(addr, PMGR_PS_PWRGATE);
+}
+
+void pmgr_ps_raise(uintptr_t addr)
+{
+    u32 v = read32(addr);
+    if (FIELD_GET(PMGR_PS_ACTUAL, v) == PMGR_PS_ACTIVE)
+        return;
+
+    write32(addr,
+            (v & ~(PMGR_AUTO_ENABLE | PMGR_WAS_CLKGATED | PMGR_WAS_PWRGATED | PMGR_PS_TARGET)) |
+                FIELD_PREP(PMGR_PS_TARGET, PMGR_PS_ACTIVE));
+    pmgr_ps_wait(addr, PMGR_PS_ACTIVE);
+}
+
+void pmgr_ps_arm_auto_enable(uintptr_t addr)
+{
+    u32 v = read32(addr);
+    if (FIELD_GET(PMGR_PS_ACTUAL, v) != PMGR_PS_PWRGATE && !(v & PMGR_AUTO_ENABLE)) {
+        u32 vc = v & ~(PMGR_WAS_CLKGATED | PMGR_WAS_PWRGATED);
+        write32(addr, vc);
+        sysop("dsb sy");
+        (void)read32(addr);
+        write32(addr, vc | PMGR_AUTO_ENABLE);
+        sysop("dsb sy");
+    }
+}
+
+void pmgr_ps_restore(uintptr_t addr, u32 saved)
+{
+    const u32 w1c = PMGR_WAS_CLKGATED | PMGR_WAS_PWRGATED;
+
+    if (FIELD_GET(PMGR_PS_ACTUAL, saved) == PMGR_PS_ACTIVE) {
+        pmgr_ps_raise(addr);
+        if (saved & PMGR_AUTO_ENABLE)
+            mask32(addr, w1c, PMGR_AUTO_ENABLE);
+    } else if (FIELD_GET(PMGR_PS_TARGET, saved) == PMGR_PS_ACTIVE && (saved & PMGR_AUTO_ENABLE)) {
+        write32(addr, saved & ~w1c);
+    }
 }
 
 static u16 pmgr_adt_get_id(const struct pmgr_device *device)
@@ -500,22 +563,134 @@ int pmgr_reset(int die, const char *name)
     return pmgr_reset_device(die, dev);
 }
 
-int pmgr_power_on(int die, const char *name)
+uintptr_t pmgr_get_device_addr(int die, const char *name)
 {
-    const struct pmgr_device *dev = NULL;
+    if (!pmgr_initialized || !name)
+        return 0;
 
     for (unsigned int i = 0; i < pmgr_devices_len; ++i) {
-        if (strncmp(pmgr_devices[i].name, name, 0x10) == 0) {
-            dev = &pmgr_devices[i];
-            break;
-        }
+        if ((pmgr_devices[i].flags & PMGR_FLAG_VIRTUAL) ||
+            strncmp(pmgr_devices[i].name, name, 0x10) != 0)
+            continue;
+        return pmgr_device_get_addr(die, &pmgr_devices[i]);
     }
+    return 0;
+}
 
-    if (!dev)
+uintptr_t pmgr_get_device_addr_by_id(int die, u16 id)
+{
+    if (!pmgr_initialized)
+        return 0;
+
+    const struct pmgr_device *dev = NULL;
+    if (pmgr_find_device(id, &dev) < 0 || !dev)
+        return 0;
+
+    if ((dev->flags & PMGR_FLAG_VIRTUAL) &&
+        (pmgr_use_group_and_offset ? dev->group_and_offset.offset == 0 : dev->addr_offset == 0))
+        return 0;
+
+    return pmgr_device_get_addr(die, dev);
+}
+
+size_t pmgr_get_device_count(void)
+{
+    return pmgr_initialized ? pmgr_devices_len : 0;
+}
+
+bool pmgr_get_device_info(size_t idx, struct pmgr_dev_info *info)
+{
+    if (!pmgr_initialized || !info || idx >= pmgr_devices_len)
+        return false;
+
+    const struct pmgr_device *dev = &pmgr_devices[idx];
+    u32 ps_idx = pmgr_use_group_and_offset ? dev->group_and_offset.group : dev->psreg_idx;
+    u32 ps_off = pmgr_use_group_and_offset ? dev->group_and_offset.offset : (dev->addr_offset << 3);
+
+    /* Skip truly virtual placeholders (offset 0) and non-MMIO unaligned IDs. */
+    if (((dev->flags & PMGR_FLAG_VIRTUAL) && ps_off == 0) || (ps_off & 7U))
+        return false;
+
+    if (ps_idx * 12 >= pmgr_ps_regs_len)
+        return false;
+
+    uintptr_t ps_addr = pmgr_device_get_addr(0, dev);
+    if (!ps_addr)
+        return false;
+
+    info->name = dev->name;
+    info->addr = ps_addr;
+    pmgr_adt_get_parents(dev, info->parents);
+    info->reg_idx = pmgr_ps_regs[3 * ps_idx];
+    info->flags = dev->flags;
+    info->is_cpu = (dev->unk1 != 0 && !info->parents[0] && !info->parents[1]);
+    return true;
+}
+
+static uintptr_t pmgr_get_reg_base(u32 reg_idx)
+{
+    u64 base = 0;
+    if (!pmgr_initialized || adt_get_reg(adt, pmgr_path, "reg", reg_idx, &base, NULL) < 0)
+        return 0;
+    return base;
+}
+
+/*
+ * Static /arm-io/pmgr reg[] index map per Apple Silicon SoC family.
+ * Entries hold the ADT reg[] slot for each hardware sub-block (-1 = absent).
+ */
+struct pmgr_reg_map {
+    u32 chip_id;
+    s8 idx[PMGR_BLK_COUNT];
+};
+
+static const struct pmgr_reg_map pmgr_reg_maps[] = {
+    /* clang-format off */
+    /*            SOC AON EAST WAKE  PS  PG GPCE PST MPMGR PMC */
+    {T8103, {  0,  1,  -1,   4, -1, -1,  -1, -1,  -1, -1}},
+    {T6000, {  0,  1,   2,   7, -1, -1,  -1, -1,  36, -1}},
+    {T6001, {  0,  1,   2,   7, -1, -1,  -1, -1,  36, -1}},
+    {T6002, {  0,  1,   2,   7, -1, -1,  -1, -1,  36, -1}},
+    {T8112, {  0,  1,  -1,   4, 30, 32,  34, 38,  -1, -1}},
+    {T6020, {  0,  1,   2,   7, -1, -1,  -1, -1,  38, -1}},
+    {T6021, {  0,  1,   2,   7, -1, -1,  -1, -1,  38, -1}},
+    {T6022, {  0,  1,   2,   7, -1, -1,  -1, -1,  38, -1}},
+    {T8122, {  0,  1,  -1,   4, 30, 32,  34, 38,  -1, -1}},
+    {T6030, {  0,  1,  -1,   4, 27, 28,  34, 37,  -1, -1}},
+    {T6031, {  0,  1,   2,   5, 37, 38,  44, 47,  55, -1}},
+    {T6034, {  0,  1,   2,   5, 37, 38,  44, 47,  55, -1}},
+    {T8132, {  0,  1,  -1,   4, 32, 34,  36, 40,  -1, 48}},
+    {T6040, {  0,  1,   2,   5, 37, 38,  44, 47,  55, 60}},
+    {T6041, {  0,  1,   2,   5, 37, 38,  44, 47,  55, 60}},
+    {T8140, {  0,  1,  -1,   4, 21, 22,  28, 31,  -1, 43}},
+    {T8142, {  0,  1,  -1,   4, 32, 34,  36, 40,  -1, 47}},
+    {T6050, {  0,  9,   1,  12, -1, -1,  -1, 14,  11,  8}},
+    /* clang-format on */
+};
+
+int pmgr_get_block_reg_index(enum pmgr_block blk)
+{
+    if (blk >= PMGR_BLK_COUNT)
         return -1;
 
-    uintptr_t addr = pmgr_device_get_addr(die, dev);
+    for (size_t i = 0; i < ARRAY_SIZE(pmgr_reg_maps); i++) {
+        if (pmgr_reg_maps[i].chip_id == chip_id)
+            return pmgr_reg_maps[i].idx[blk];
+    }
+    return -1;
+}
 
+uintptr_t pmgr_get_block(enum pmgr_block blk)
+{
+    int idx = pmgr_get_block_reg_index(blk);
+    if (idx < 0)
+        return 0;
+    return pmgr_get_reg_base((u32)idx);
+}
+
+int pmgr_power_on(int die, const char *name)
+{
+    uintptr_t addr = pmgr_get_device_addr(die, name);
     if (!addr)
         return -1;
 

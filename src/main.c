@@ -9,6 +9,7 @@
 #include "aic.h"
 #include "cpufreq.h"
 #include "display.h"
+#include "efi_psci.h"
 #include "exception.h"
 #include "fb.h"
 #include "firmware.h"
@@ -208,6 +209,8 @@ void graviton_main(void)
 #ifdef USE_FB
     fb_shutdown(next_stage.restore_logo);
 #endif
+    if (efi_psci_is_active())
+        heapblock_switch_to_runtime();
     dc_civac_range(&next_stage, sizeof(next_stage));
     mmu_shutdown();
 #endif

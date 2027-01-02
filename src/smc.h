@@ -14,4 +14,9 @@ int smc_write_u32(smc_dev_t *smc, u32 key, u32 value);
 smc_dev_t *smc_init(void);
 void smc_shutdown(smc_dev_t *smc);
 
+/* Polled suspend/resume helpers for an already-booted AON SMC session. */
+void smc_suspend_early(void);
+void smc_suspend_late(void);
+void smc_resume(void);
+
 #endif

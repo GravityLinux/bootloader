@@ -72,14 +72,6 @@
 
 #define IOVA_MASK GENMASK(35, 0)
 
-enum rtkit_power_state {
-    RTKIT_POWER_OFF = 0x00,
-    RTKIT_POWER_SLEEP = 0x01,
-    RTKIT_POWER_QUIESCED = 0x10,
-    RTKIT_POWER_ON = 0x20,
-    RTKIT_POWER_INIT = 0x220,
-};
-
 struct rtkit_dev {
     char *name;
 
@@ -722,4 +714,57 @@ bool rtkit_sleep(rtkit_dev_t *rtk)
 
     asc_cpu_stop(rtk->asc);
     return 0;
+}
+
+void rtkit_polled_handle_bg(asc_dev_t *asc, const struct asc_message *msg)
+{
+    u32 ep = msg->msg1 & 0xffU;
+    if (ep == RTKIT_EP_SYSLOG || ep == RTKIT_EP_IOREPORT || ep == 7U) {
+        struct asc_message ack = {.msg0 = msg->msg0, .msg1 = ep};
+        asc_send(asc, &ack);
+    }
+}
+
+static bool rtkit_polled_send_mgmt_wait(asc_dev_t *asc, u64 tx_msg0, u64 expect_msg0,
+                                        u32 timeout_us)
+{
+    struct asc_message tx = {.msg0 = tx_msg0, .msg1 = RTKIT_EP_MGMT};
+    asc_send(asc, &tx);
+
+    u64 timeout = timeout_calculate(timeout_us);
+    struct asc_message rx;
+    while (!timeout_expired(timeout)) {
+        if (asc_recv(asc, &rx)) {
+            if ((rx.msg1 & 0xffU) == RTKIT_EP_MGMT && rx.msg0 == expect_msg0)
+                return true;
+            rtkit_polled_handle_bg(asc, &rx);
+        }
+    }
+    return false;
+}
+
+bool rtkit_polled_set_ap_pwr_state(asc_dev_t *asc, u64 state, u32 timeout_us)
+{
+    u64 msg = FIELD_PREP(MGMT_TYPE, MGMT_MSG_AP_PWR_STATE) | state;
+    return rtkit_polled_send_mgmt_wait(asc, msg, msg, timeout_us);
+}
+
+void rtkit_polled_quiesce(asc_dev_t *asc, u64 state)
+{
+    struct asc_message rx;
+
+    if (!asc)
+        return;
+
+    for (int i = 0; i < 64 && asc_recv(asc, &rx); i++)
+        ;
+
+    (void)rtkit_polled_set_ap_pwr_state(asc, state, 500000);
+    (void)rtkit_polled_send_mgmt_wait(asc, FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) | state,
+                                      FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE_ACK) | state,
+                                      500000);
+
+    asc_mbox_clear_i2a(asc);
+    asc_cpu_stop(asc);
+    sysop("dsb sy");
 }

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "adt.h"
+#include "cpu_regs.h"
+#include "memory.h"
 #include "pcie.h"
 #include "pmgr.h"
 #include "string.h"
@@ -143,7 +145,6 @@ enum apcie_type {
     APCIE_T8132 = 4,
     APCIE_T8140 = 5,
     APCIE_T8142 = 6,
-    APCIE_T6050 = 7,
 };
 
 struct reg_info {
@@ -158,6 +159,7 @@ struct reg_info {
     int phy_ip_idx;
     int axi_idx;
     int fuse_idx;
+    int clkgen_idx;
     bool alt_phy_start;
 };
 
@@ -216,18 +218,21 @@ static const struct reg_info regs_t8132 = {
     .phy_ip_idx = 3,
     .axi_idx = 4,
     .fuse_idx = 5,
+    .clkgen_idx = 6,
 };
 
 static const struct reg_info regs_t8140 = {
     .type = APCIE_T8140,
-    .compat = APCIE_T8140,
+    .compat = APCIE_T8122,
     .shared_reg_count = 7,
     .config_idx = 0,
     .rc_idx = 1,
     .phy_common_idx = 2,
     .phy_idx = 2,
+    .phy_ctrl_reset = APCIE_PHY_CTRL_RESET_T8132,
     .phy_ip_idx = 3,
     .axi_idx = 4,
+    .clkgen_idx = 6,
 };
 
 static const struct reg_info regs_t8142 = {
@@ -242,10 +247,11 @@ static const struct reg_info regs_t8142 = {
     .phy_ip_idx = 4,
     .axi_idx = 5,
     .fuse_idx = 6,
+    .clkgen_idx = 6,
 };
 
 static const struct reg_info regs_t6050 = {
-    .type = APCIE_T6050,
+    .type = APCIE_T8142,
     .compat = APCIE_T8122,
     .shared_reg_count = 16,
     .config_idx = 0,
@@ -256,6 +262,7 @@ static const struct reg_info regs_t6050 = {
     .phy_ip_idx = 4,
     .axi_idx = 5,
     .fuse_idx = 6,
+    .clkgen_idx = 6,
 };
 
 static const struct reg_info regs_t6031 = {
@@ -290,6 +297,8 @@ struct state {
     u64 phy_base[MAX_PHYS];
     u64 phy_ip_base[MAX_PHYS];
     u64 fuse_base;
+    u64 clkgen_base;
+    u64 cio3_base;
     u32 port_count;
     u64 port_base[8];
     u64 port_ltssm_base[8];
@@ -297,9 +306,28 @@ struct state {
     u64 port_intr2axi_base[8];
     const struct reg_info *pcie_regs;
     bool initialized;
+
+    /* Saved state for iBoot-configured clocks and AXI2AF bridge */
+    u32 saved_axi_en0;
+    u32 saved_axi_en1;
+    u32 saved_cio3[68];
+    bool saved_cio3_ok;
 };
 
 static struct state controllers[NUM_CONTROLLERS];
+
+static bool pcie_phy_already_up(const struct state *state)
+{
+    if (state->pcie_regs->type != APCIE_T602X && state->pcie_regs->compat != APCIE_T8122)
+        return false;
+
+    for (int phy = 0; phy < state->num_phys; phy++) {
+        if (!(read32(state->phy_base[phy] + 4) & 0x10))
+            return false;
+    }
+
+    return true;
+}
 
 static int pcie_init_controller(int controller, const char *path)
 {
@@ -442,13 +470,10 @@ static int pcie_init_controller(int controller, const char *path)
         return -1;
     }
 
-    if (state->pcie_regs->compat == APCIE_T8122 || state->pcie_regs->type == APCIE_T8140) {
+    if (state->pcie_regs->compat == APCIE_T8122) {
         // The T8122 init seems very similar to the T602X, with different offsets,
         // and with reg[2], [3] and [4] coalesced to reg[2] in the ADT.
-        state->phy_base[0] +=
-            (state->pcie_regs->type == APCIE_T8142 || state->pcie_regs->type == APCIE_T6050)
-                ? 0x20000
-                : 0x8000;
+        state->phy_base[0] += (state->pcie_regs->type == APCIE_T8142) ? 0x20000 : 0x8000;
         state->phy_common_base += 0x4000;
     }
 
@@ -460,6 +485,12 @@ static int pcie_init_controller(int controller, const char *path)
     if (adt_get_reg(adt, adt_path, "reg", state->pcie_regs->fuse_idx, &state->fuse_base, NULL)) {
         printf("pcie: Error getting reg with index %d for %s\n", state->pcie_regs->fuse_idx, path);
         return -1;
+    }
+
+    if (state->pcie_regs->clkgen_idx > 0 &&
+        adt_get_reg(adt, adt_path, "reg", state->pcie_regs->clkgen_idx, &state->clkgen_base,
+                    NULL) == 0) {
+        state->cio3_base = state->clkgen_base + 0x2200ULL;
     }
 
     u32 reg_len;
@@ -503,14 +534,20 @@ static int pcie_init_controller(int controller, const char *path)
     }
 
     /*
-     * Initialize PHY.
+     * Initialize PHY. When iBoot leaves a Gen-4 PHY running (ctrl+4 BIT(4)
+     * set), re-tuning AUSPMA registers (phy_ip+0xa000) faults and ctrl+8 no
+     * longer asserts ready; after S2R warm wake the PHY is in reset and
+     * pcie_init() brings it up in full.
      */
+    bool phy_already_up = pcie_phy_already_up(state);
 
-    if (!adt_getprop(adt, adt_offset, "apcie-phy-tunables", NULL)) {
-        printf("pcie: No PHY tunables\n");
-    } else if (tunables_apply_local(path, "apcie-phy-tunables", state->pcie_regs->phy_idx)) {
-        printf("pcie: Error applying %s for %s\n", "apcie-phy-tunables", path);
-        return -1;
+    if (!phy_already_up) {
+        if (!adt_getprop(adt, adt_offset, "apcie-phy-tunables", NULL)) {
+            printf("pcie: No PHY tunables\n");
+        } else if (tunables_apply_local(path, "apcie-phy-tunables", state->pcie_regs->phy_idx)) {
+            printf("pcie: Error applying %s for %s\n", "apcie-phy-tunables", path);
+            return -1;
+        }
     }
 
     if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->type == APCIE_T6031) {
@@ -521,7 +558,7 @@ static int pcie_init_controller(int controller, const char *path)
         }
     }
 
-    for (int phy = 0; phy < state->num_phys; phy++) {
+    for (int phy = 0; !phy_already_up && phy < state->num_phys; phy++) {
         set32(state->phy_base[phy] + APCIE_PHY_CTRL, APCIE_PHY_CTRL_CLK0REQ);
         if (poll32(state->phy_base[phy] + APCIE_PHY_CTRL, APCIE_PHY_CTRL_CLK0ACK,
                    APCIE_PHY_CTRL_CLK0ACK, 50000)) {
@@ -537,15 +574,14 @@ static int pcie_init_controller(int controller, const char *path)
         }
 
         clear32(state->phy_base[phy] + APCIE_PHY_CTRL, state->pcie_regs->phy_ctrl_reset);
-        udelay(1);
+        udelay(10);
 
         /* ??? */
         if (state->pcie_regs->type == APCIE_T81XX) {
             set32(state->rc_base + APCIE_PHYIF_CTRL, APCIE_PHYIF_CTRL_RUN);
             udelay(1);
         } else if (state->pcie_regs->type == APCIE_T602X ||
-                   state->pcie_regs->compat == APCIE_T8122 ||
-                   state->pcie_regs->type == APCIE_T8140) {
+                   state->pcie_regs->compat == APCIE_T8122) {
             set32(state->phy_base[phy] + 4, 0x01);
         }
 
@@ -582,8 +618,11 @@ static int pcie_init_controller(int controller, const char *path)
             }
         }
 
-        /* T8142 PHY-IP post-tuning write; the bit's function is unknown. */
-        if (state->pcie_regs->type == APCIE_T8142)
+        /*
+         * Gen-4 PHY-IP post-tuning write; the bit's function is unknown.
+         * TODO: check on T6050; this write was only found on T8140/T8142.
+         */
+        if (state->pcie_regs->type == APCIE_T8142 || state->pcie_regs->type == APCIE_T8140)
             clear32(state->phy_ip_base[phy] + 0x90, BIT(16));
 
         if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122) {
@@ -591,33 +630,30 @@ static int pcie_init_controller(int controller, const char *path)
         }
     }
 
-    if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122 ||
-        state->pcie_regs->type == APCIE_T8140) {
+    if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122) {
         mask32(state->phy_common_base + APCIE_PHYCMN_CLK, APCIE_PHYCMN_CLK_MODE,
                FIELD_PREP(APCIE_PHYCMN_CLK_MODE, 1));
-    }
 
-    if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122) {
-        // Why always PHY 1 in this case?
-        u32 off = state->num_phys > 1 ? PHY_STRIDE : 0;
-        if (poll32(state->phy_base[0] + off + 0x8, 1, 1, 250000)) {
-            printf("pcie: PHY clock enable timed out\n");
-            return -1;
-        }
-        for (int phy = 0; phy < state->num_phys; phy++) {
-            if (state->pcie_regs->type == APCIE_T602X) {
-                set32(state->phy_base[phy] + APCIE_PHY_CTRL, 0x300);
-            } else if (state->pcie_regs->type == APCIE_T8142 ||
-                       state->pcie_regs->type == APCIE_T6050) {
-                set32(state->phy_base[phy] + APCIE_PHY_CTRL, BIT(27));
-            } else if (state->pcie_regs->compat == APCIE_T8122) {
-                set32(state->phy_base[phy] + APCIE_PHY_CTRL, 0x200);
+        if (!phy_already_up) {
+            // Why always PHY 1 in this case?
+            u32 off = state->num_phys > 1 ? PHY_STRIDE : 0;
+            if (poll32(state->phy_base[0] + off + 0x8, 1, 1, 250000)) {
+                printf("pcie: PHY clock enable timed out\n");
+                return -1;
             }
+            for (int phy = 0; phy < state->num_phys; phy++) {
+                if (state->pcie_regs->type == APCIE_T602X) {
+                    set32(state->phy_base[phy] + APCIE_PHY_CTRL, 0x300);
+                } else if (state->pcie_regs->type == APCIE_T8142 ||
+                           state->pcie_regs->type == APCIE_T8140) {
+                    set32(state->phy_base[phy] + APCIE_PHY_CTRL, BIT(27));
+                } else if (state->pcie_regs->compat == APCIE_T8122) {
+                    set32(state->phy_base[phy] + APCIE_PHY_CTRL, 0x200);
+                }
+            }
+            udelay(50);
         }
-    }
 
-    if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122 ||
-        state->pcie_regs->type == APCIE_T8140) {
         write32(state->rc_base + 0x54, 0x140);
         write32(state->rc_base + 0x50, 0x1);
         if (poll32(state->rc_base + 0x58, 1, 1, 250000)) {
@@ -707,8 +743,7 @@ static int pcie_init_controller(int controller, const char *path)
             clear32(state->axi_base + 0x600, BIT(16));
         }
 
-        if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122 ||
-            state->pcie_regs->type == APCIE_T8140) {
+        if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122) {
             write32(state->port_base[port] + 0x88, 0x110);
             write32(state->port_base[port] + 0x100, 0xffffffff);
             write32(state->port_base[port] + 0x148, 0xffffffff);
@@ -717,8 +752,7 @@ static int pcie_init_controller(int controller, const char *path)
             write32(state->port_base[port] + 0x84, 0x0);
             if (state->pcie_regs->type == APCIE_T602X) {
                 write32(state->port_base[port] + 0x104, 0x7fffffff);
-            } else if (state->pcie_regs->compat == APCIE_T8122 ||
-                       state->pcie_regs->type == APCIE_T8140) {
+            } else if (state->pcie_regs->compat == APCIE_T8122) {
                 write32(state->port_base[port] + 0x104, 0xfffffff0);
             }
             write32(state->port_base[port] + 0x124, 0x100);
@@ -726,11 +760,11 @@ static int pcie_init_controller(int controller, const char *path)
             write32(state->port_base[port] + 0x13c, 0x10);
             write32(state->port_base[port] + 0x800, 0x100100);
             write32(state->port_base[port] + 0x808, 0x1000ff);
-            if (state->pcie_regs->type == APCIE_T6050)
+            if (state->pcie_regs->type == APCIE_T8142)
                 write32(state->port_base[port] + 0x82c, BIT(16));
             else
                 write32(state->port_base[port] + 0x82c, 0x0);
-            if (state->pcie_regs->compat == APCIE_T8122 || state->pcie_regs->type == APCIE_T8140) {
+            if (state->pcie_regs->compat == APCIE_T8122) {
                 for (int i = 0; i < 16; i++) {
                     write32(state->port_base[port] + 0x3000 + 4 * i, 0);
                 }
@@ -750,8 +784,7 @@ static int pcie_init_controller(int controller, const char *path)
             write32(state->port_base[port] + 0x144, 0x253770);
             write32(state->port_base[port] + 0x21c, 0x0);
             write32(state->port_base[port] + 0x834, 0x0);
-            if (controller != APCIE || state->pcie_regs->compat == APCIE_T8122 ||
-                state->pcie_regs->type == APCIE_T8140)
+            if (controller != APCIE || state->pcie_regs->compat == APCIE_T8122)
                 write32(state->port_base[port] + 0x83c, 0x0);
         }
 
@@ -762,8 +795,7 @@ static int pcie_init_controller(int controller, const char *path)
 
         set32(state->port_base[port] + APCIE_PORT_APPCLK, APCIE_PORT_APPCLK_EN);
 
-        if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122 ||
-            state->pcie_regs->type == APCIE_T8140) {
+        if (state->pcie_regs->type == APCIE_T602X || state->pcie_regs->compat == APCIE_T8122) {
             clear32(state->port_phy_base[port] + APCIE_PHY_CTRL,
                     APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ);
 
@@ -783,15 +815,14 @@ static int pcie_init_controller(int controller, const char *path)
 
             if (state->pcie_regs->type == APCIE_T602X) {
                 clear32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x4000);
-            } else if (state->pcie_regs->compat == APCIE_T8122 ||
-                       state->pcie_regs->type == APCIE_T8140) {
+            } else if (state->pcie_regs->compat == APCIE_T8122) {
                 clear32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x10);
             }
             set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x200);
             set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x400);
 
             set32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
-            if (state->pcie_regs->type == APCIE_T6050) {
+            if (state->pcie_regs->type == APCIE_T8142) {
                 if (poll32(state->port_base[port] + 0xa8, BIT(0), BIT(0), 250000)) {
                     printf("pcie: Port reset handshake timed out on %s\n", bridge);
                     return -1;
@@ -983,4 +1014,268 @@ int pcie_shutdown(void)
     printf("pcie: Shutdown.\n");
 
     return 0;
+}
+
+void pcie_mark_uninitialized(void)
+{
+    for (u32 controller = 0; controller < NUM_CONTROLLERS; controller++)
+        controllers[controller].initialized = false;
+    pcie_initialized = false;
+}
+
+static struct {
+    uintptr_t gp_ps;
+    uintptr_t sys_gp_ps;
+    uintptr_t sys_gp_ocla_ps;
+    uintptr_t st_ps;
+    uintptr_t sys_st_ps;
+    uintptr_t sys_st_ocla_ps;
+    uintptr_t phy_sw_ps;
+    uintptr_t st0_aus5_aon_ps;
+    uintptr_t st0_aus5_ps;
+    uintptr_t ans_ps;
+    bool valid;
+} pcie_pm_doms;
+
+static void pcie_init_pm_domains(void)
+{
+    if (pcie_pm_doms.valid)
+        return;
+
+    pcie_pm_doms.gp_ps = pmgr_get_device_addr(0, "APCIE_GP");
+    pcie_pm_doms.sys_gp_ps = pmgr_get_device_addr(0, "APCIE_SYS_GP");
+    pcie_pm_doms.sys_gp_ocla_ps = pmgr_get_device_addr(0, "SYS_GP_OCLA");
+    pcie_pm_doms.st_ps = pmgr_get_device_addr(0, "APCIE_ST");
+    pcie_pm_doms.sys_st_ps = pmgr_get_device_addr(0, "APCIE_SYS_ST");
+    pcie_pm_doms.sys_st_ocla_ps = pmgr_get_device_addr(0, "SYS_ST_OCLA");
+    pcie_pm_doms.phy_sw_ps = pmgr_get_device_addr(0, "APCIE_PHY_SW");
+    pcie_pm_doms.st0_aus5_aon_ps = pmgr_get_device_addr(0, "ST0_AUS5_AON");
+    pcie_pm_doms.st0_aus5_ps = pmgr_get_device_addr(0, "ST0_AUS5");
+    pcie_pm_doms.ans_ps = pmgr_get_device_addr(0, "ANS");
+    pcie_pm_doms.valid = true;
+}
+
+void pcie_suspend(void)
+{
+    struct state *st = &controllers[APCIE];
+
+    pcie_init_pm_domains();
+    if (!pcie_pm_doms.gp_ps)
+        return;
+
+    if (!pmgr_ps_is_off(pcie_pm_doms.gp_ps)) {
+        pmgr_ps_raise(pcie_pm_doms.gp_ps);
+        pmgr_ps_raise(pcie_pm_doms.sys_gp_ps);
+        pmgr_ps_raise(pcie_pm_doms.st_ps);
+        pmgr_ps_raise(pcie_pm_doms.sys_st_ps);
+
+        if (!st->saved_cio3_ok && st->cio3_base) {
+            if (st->axi_base) {
+                st->saved_axi_en0 = read32(st->axi_base + 0x104ULL);
+                st->saved_axi_en1 = read32(st->axi_base + 0x108ULL);
+            }
+            for (u32 i = 0; i < 68U; i++)
+                st->saved_cio3[i] = read32(st->cio3_base + (u64)i * 4ULL);
+            st->saved_cio3_ok = true;
+            dc_civac_range(st, sizeof(*st));
+            sysop("dsb sy");
+        }
+
+        /* 1. Shut down Gen-4 APCIE PHY cleanly before power-gating */
+        if (pcie_pm_doms.phy_sw_ps && st->phy_base[0] &&
+            !pmgr_ps_is_off(pcie_pm_doms.phy_sw_ps)) {
+            pmgr_ps_raise(pcie_pm_doms.phy_sw_ps);
+            if (pcie_pm_doms.st0_aus5_ps) {
+                pmgr_ps_raise(pcie_pm_doms.st0_aus5_aon_ps);
+                pmgr_ps_raise(pcie_pm_doms.st0_aus5_ps);
+            }
+            const u64 ctrl = st->phy_base[0] + APCIE_PHY_CTRL;
+            const u64 run = st->phy_base[0] + 4ULL;
+            const u64 phy_ip = st->phy_ip_base[0];
+
+            set32(ctrl, BIT(27));
+            sysop("dsb sy");
+            udelay(10);
+
+            clear32(phy_ip + 0x38ULL, 3U << 26);
+            set32(phy_ip + 0x8cULL, 0xfU << 24);
+            sysop("dsb sy");
+            udelay(5);
+
+            set32(ctrl, APCIE_PHY_CTRL_RESET_T8132);
+            sysop("dsb sy");
+            udelay(2);
+
+            clear32(ctrl, APCIE_PHY_CTRL_CLK1REQ);
+            sysop("dsb sy");
+            poll32(ctrl, APCIE_PHY_CTRL_CLK1ACK, 0, 50000);
+            udelay(2);
+
+            clear32(ctrl, APCIE_PHY_CTRL_CLK0REQ);
+            sysop("dsb sy");
+            poll32(ctrl, APCIE_PHY_CTRL_CLK0ACK, 0, 50000);
+            udelay(2);
+
+            if (pcie_pm_doms.st0_aus5_ps) {
+                pmgr_ps_lower(pcie_pm_doms.st0_aus5_ps);
+                pmgr_ps_lower(pcie_pm_doms.st0_aus5_aon_ps);
+            }
+
+            clear32(ctrl, BIT(27));
+            sysop("dsb sy");
+            udelay(10);
+
+            clear32(run, BIT(4));
+            clear32(run, BIT(0));
+            sysop("dsb sy");
+        } else if (pcie_pm_doms.st0_aus5_ps) {
+            pmgr_ps_lower(pcie_pm_doms.st0_aus5_ps);
+            pmgr_ps_lower(pcie_pm_doms.st0_aus5_aon_ps);
+        }
+        if (pcie_pm_doms.phy_sw_ps)
+            pmgr_ps_lower(pcie_pm_doms.phy_sw_ps);
+
+        /* 2. Shut down pcieclkgen PLL */
+        if (st->clkgen_base) {
+            u64 clk = st->clkgen_base;
+            mask32(clk, BIT(5), 3U << 3);
+            mask32(clk, BIT(0), BIT(1));
+            sysop("dsb sy");
+            poll32(clk, BIT(31), 0, 20000);
+            set32(clk, BIT(2));
+            mask32(clk, BIT(1), BIT(0));
+            sysop("dsb sy");
+        }
+
+        if (pcie_pm_doms.sys_st_ocla_ps)
+            pmgr_ps_lower(pcie_pm_doms.sys_st_ocla_ps);
+        pmgr_ps_lower(pcie_pm_doms.sys_st_ps);
+        pmgr_ps_lower(pcie_pm_doms.st_ps);
+        if (st->axi_base) {
+            clear32(st->axi_base + 0x104ULL, 1U);
+            clear32(st->axi_base + 0x108ULL, 7U);
+            sysop("dsb sy");
+        }
+        if (pcie_pm_doms.sys_gp_ocla_ps)
+            pmgr_ps_lower(pcie_pm_doms.sys_gp_ocla_ps);
+        pmgr_ps_lower(pcie_pm_doms.sys_gp_ps);
+        pmgr_ps_lower(pcie_pm_doms.gp_ps);
+    } else if (pcie_pm_doms.st0_aus5_ps) {
+        pmgr_ps_lower(pcie_pm_doms.st0_aus5_ps);
+        pmgr_ps_lower(pcie_pm_doms.st0_aus5_aon_ps);
+    }
+
+    if (pcie_pm_doms.ans_ps)
+        pmgr_ps_lower(pcie_pm_doms.ans_ps);
+}
+
+void pcie_resume_domains(void)
+{
+    struct state *st = &controllers[APCIE];
+
+    pcie_init_pm_domains();
+
+    if (pcie_pm_doms.ans_ps)
+        pmgr_ps_raise(pcie_pm_doms.ans_ps);
+
+    if (!pcie_pm_doms.gp_ps)
+        return;
+
+    pmgr_ps_raise(pcie_pm_doms.gp_ps);
+    pmgr_ps_raise(pcie_pm_doms.sys_gp_ps);
+    if (pcie_pm_doms.sys_gp_ocla_ps)
+        pmgr_ps_raise(pcie_pm_doms.sys_gp_ocla_ps);
+    sysop("dsb sy");
+
+    if (st->axi_base) {
+        int apcie_node = adt ? adt_path_offset(adt, "/arm-io/apcie") : -1;
+        if (apcie_node >= 0 && adt_getprop(adt, apcie_node, "apcie-axi2af-tunables", NULL))
+            tunables_apply_local_addr("/arm-io/apcie", "apcie-axi2af-tunables", st->axi_base);
+        u32 axi0 = st->saved_axi_en0 ? st->saved_axi_en0 : 0x00010003U;
+        u32 axi1 = st->saved_axi_en1 ? st->saved_axi_en1 : 0x000413b1U;
+        write32(st->axi_base + 0x100ULL, 0x000000ffU);
+        write32(st->axi_base + 0x104ULL, axi0);
+        write32(st->axi_base + 0x108ULL, axi1);
+        sysop("dsb sy");
+
+        if (st->pcie_regs && st->pcie_regs->type == APCIE_T8142 && st->port_base[0]) {
+            u64 port0_status = st->port_base[0] + APCIE_PORT_STATUS;
+            for (u32 retry = 0; retry < 24U && !(read32(port0_status) & BIT(2)); retry++) {
+                write32(st->axi_base + 0x104ULL, axi0 & ~1U);
+                write32(st->axi_base + 0x108ULL, axi1 & ~7U);
+                sysop("dsb sy");
+                if (pcie_pm_doms.sys_gp_ocla_ps)
+                    pmgr_ps_lower(pcie_pm_doms.sys_gp_ocla_ps);
+                pmgr_ps_lower(pcie_pm_doms.sys_gp_ps);
+                udelay(50);
+                pmgr_ps_raise(pcie_pm_doms.sys_gp_ps);
+                if (pcie_pm_doms.sys_gp_ocla_ps)
+                    pmgr_ps_raise(pcie_pm_doms.sys_gp_ocla_ps);
+                write32(st->axi_base + 0x100ULL, 0x000000ffU);
+                write32(st->axi_base + 0x104ULL, axi0);
+                write32(st->axi_base + 0x108ULL, axi1);
+                sysop("dsb sy");
+            }
+        }
+    }
+
+    pmgr_ps_raise(pcie_pm_doms.st_ps);
+    pmgr_ps_raise(pcie_pm_doms.sys_st_ps);
+    if (pcie_pm_doms.sys_st_ocla_ps)
+        pmgr_ps_raise(pcie_pm_doms.sys_st_ocla_ps);
+    if (pcie_pm_doms.phy_sw_ps)
+        pmgr_ps_raise(pcie_pm_doms.phy_sw_ps);
+    if (pcie_pm_doms.st0_aus5_ps) {
+        pmgr_ps_raise(pcie_pm_doms.st0_aus5_aon_ps);
+        pmgr_ps_raise(pcie_pm_doms.st0_aus5_ps);
+    }
+    sysop("dsb sy");
+}
+
+void pcie_resume_clks(void)
+{
+    struct state *st = &controllers[APCIE];
+
+    if (!st->cio3_base || !st->clkgen_base)
+        return;
+
+    /* Restore cio3pllcore & pcieclkgen if unlocked across S2R */
+    u64 cio3 = st->cio3_base;
+    u64 clk = st->clkgen_base;
+    u32 clk_before = read32(clk);
+
+    if (!(read32(cio3 + 0x34ULL) & BIT(31))) {
+        int apcie_node = adt ? adt_path_offset(adt, "/arm-io/apcie") : -1;
+        if (apcie_node >= 0 && adt_getprop(adt, apcie_node, "apcie-cio3pllcore-tunables", NULL))
+            tunables_apply_local_addr("/arm-io/apcie", "apcie-cio3pllcore-tunables", cio3);
+        if (st->saved_cio3_ok) {
+            for (u32 i = 0; i < 68U; i++) {
+                u32 off = i * 4U;
+                if (off == 0x00U || off == 0x34U)
+                    continue;
+                if (read32(cio3 + off) != st->saved_cio3[i])
+                    write32(cio3 + off, st->saved_cio3[i]);
+            }
+        }
+        write32(cio3 + 0x00ULL, 0x00081f55U);
+        write32(cio3 + 0x24ULL, 0x00000818U);
+        write32(cio3 + 0x28ULL, 0x00000b18U);
+        write32(cio3 + 0x4cULL, st->saved_cio3_ok ? st->saved_cio3[0x4c / 4] : 0x1f800093U);
+        write32(cio3 + 0xe8ULL, 0x01024201U);
+        sysop("dsb sy");
+        poll32(cio3 + 0x34ULL, BIT(31), BIT(31), 10000);
+    }
+
+    if ((clk_before & 0x3ffU) != 0x239U) {
+        write32(clk + 0x00ULL, 0x0000023dU);
+        write32(clk + 0x04ULL, 0x80000030U);
+        write32(clk + 0x00ULL, 0x00000239U);
+        sysop("dsb sy");
+        poll32(clk, BIT(31), 0, 10000);
+        udelay(100);
+        write32(clk + 0x00ULL, 0x00000239U);
+        sysop("dsb sy");
+        poll32(clk, BIT(31), 0, 10000);
+        udelay(100);
+    }
 }

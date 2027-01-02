@@ -627,7 +627,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             break;
 
         case P_DAPF_INIT_ALL:
-            reply->retval = dapf_init_all();
+            reply->retval = dapf_init_all(true);
             break;
         case P_DAPF_INIT:
             reply->retval = dapf_init((const char *)request->args[0], request->args[1]);

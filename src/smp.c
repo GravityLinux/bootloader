@@ -28,11 +28,13 @@
 #define RVBAR_ADDR GENMASK(47, 12)
 
 struct spin_table {
-    u64 mpidr;
-    u64 flag;
-    u64 target;
-    u64 args[4];
-    u64 retval;
+    volatile u64 mpidr;
+    volatile u64 flag;
+    u8 _pad0[48];
+    volatile u64 target;
+    volatile u64 args[4];
+    volatile u64 retval;
+    u8 _pad1[16];
 } __attribute__((aligned(64)));
 
 void *_reset_stack;
@@ -45,15 +47,23 @@ u8 dummy_stack_el1[DUMMY_STACK_SIZE]; // EL1 stack if EL3 exists
 u8 *secondary_stacks[MAX_CPUS] = {dummy_stack};
 u8 *secondary_stacks_el3[MAX_EL3_CPUS];
 
-static volatile bool wfe_mode __attribute__((aligned(64))) = false;
+static volatile bool wfe_mode __attribute__((aligned(64))) = true;
 
 static volatile int target_cpu __attribute__((aligned(64)));
 static int cpu_nodes[MAX_CPUS];
+static u32 cpu_regs[MAX_CPUS];
+static u32 cpu_core_masks[MAX_CPUS];
+static u64 cpu_impls[MAX_CPUS];
+static u32 smp_num_cpus;
+static u32 smp_num_ecores;
+static u32 smp_num_clusters;
 static struct spin_table spin_table[MAX_CPUS];
 static u64 pmgr_reg;
 static u64 cpu_start_off;
 
 extern u8 _vectors_start[0];
+extern u8 _stack_top[0];
+extern char _rodata_end[];
 int boot_cpu_idx = -1;
 u64 boot_cpu_mpidr = 0;
 
@@ -102,6 +112,8 @@ void smp_secondary_entry(void)
         sysop("dmb sy");
         me->target = 0;
         sysop("dmb sy");
+        dc_civac_range(me, sizeof(*me));
+        sysop("dsb sy");
     }
 }
 
@@ -128,21 +140,22 @@ static u32 smp_cpu_core_mask(int cpu_node, u8 cluster, u8 core)
     return BIT(4 * cluster + core);
 }
 
-static void smp_start_cpu(int index, int die, int cluster, int core, u32 core_mask, u64 impl,
+static bool smp_start_cpu(int index, int die, int cluster, int core, u32 core_mask, u64 impl,
                           u64 cpu_start_base)
 {
     int i;
 
-    if (index >= MAX_CPUS)
-        return;
+    if (index < 0 || index >= MAX_CPUS || index == boot_cpu_idx)
+        return false;
 
     if (has_el3() && index >= MAX_EL3_CPUS)
-        return;
+        return false;
 
     if (spin_table[index].flag)
-        return;
+        return true;
 
-    if (cpu_features->m4_locked_sysregs && (read64(impl) & RVBAR_ADDR) != (u64)_vectors_start) {
+    if (impl && cpu_features->m4_locked_sysregs &&
+        (read64(impl) & RVBAR_ADDR) != (u64)_vectors_start) {
         printf("Failed! \n    RVBAR (=0x%lx) is locked and differs from entry point (=0x%lx)\n",
                read64(impl) & RVBAR_ADDR, (u64)_vectors_start);
     }
@@ -152,23 +165,22 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u32 core_ma
     memset(&spin_table[index], 0, sizeof(struct spin_table));
 
     target_cpu = index;
-    dc_civac_range(&spin_table[index], sizeof(struct spin_table));
-    dc_civac_range((void *)&target_cpu, sizeof(target_cpu));
-    secondary_stacks[index] = memalign(0x4000, SECONDARY_STACK_SIZE);
+    if (!secondary_stacks[index] || secondary_stacks[index] == dummy_stack)
+        secondary_stacks[index] = memalign(0x4000, SECONDARY_STACK_SIZE);
+    dc_civac_range(secondary_stacks[index], SECONDARY_STACK_SIZE);
     if (has_el3()) {
-        secondary_stacks_el3[index] = memalign(0x4000, SECONDARY_STACK_SIZE);
+        if (!secondary_stacks_el3[index])
+            secondary_stacks_el3[index] = memalign(0x4000, SECONDARY_STACK_SIZE);
         _reset_stack = secondary_stacks_el3[index] + SECONDARY_STACK_SIZE; // EL3
         _reset_stack_el1 = secondary_stacks[index] + SECONDARY_STACK_SIZE; // EL1
-
-        dc_civac_range(&_reset_stack_el1, sizeof(void *));
     } else
         _reset_stack = secondary_stacks[index] + SECONDARY_STACK_SIZE;
 
-    dc_civac_range(&_reset_stack, sizeof(void *));
+    dc_civac_range(_rodata_end, (size_t)((char *)_stack_top - _rodata_end));
 
     sysop("dsb sy");
 
-    if (!cpu_features->m4_locked_sysregs) {
+    if (impl && !cpu_features->m4_locked_sysregs) {
         // This also clears RVBAR_LOCK, so that HV can set RVBAR later when the core is running
         write64(impl, (u64)_vectors_start);
     }
@@ -181,6 +193,7 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u32 core_ma
 
     // Actually start the core
     write32(cpu_start_base + 0x8 + 4 * cluster, 1 << core);
+    sysop("dsb sy");
 
     for (i = 0; i < 100; i++) {
         dc_civac_range(&spin_table[index], sizeof(struct spin_table));
@@ -197,6 +210,10 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u32 core_ma
 
     _reset_stack = dummy_stack + DUMMY_STACK_SIZE;
     _reset_stack_el1 = dummy_stack_el1 + DUMMY_STACK_SIZE;
+    dc_civac_range(&_reset_stack, sizeof(void *));
+    sysop("dsb sy");
+
+    return i < 100;
 }
 
 static void smp_stop_cpu(int index, int die, int cluster, int core, u32 core_mask, u64 impl,
@@ -324,6 +341,11 @@ void smp_start_secondaries(void)
             return;
     }
 
+    smp_num_cpus = 0;
+    smp_num_ecores = 0;
+    smp_num_clusters = 0;
+    u32 cluster_mask = 0;
+
     ADT_FOREACH_CHILD(adt, node)
     {
         u32 cpu_id;
@@ -338,6 +360,19 @@ void smp_start_secondaries(void)
         }
 
         cpu_nodes[cpu_id] = node;
+        if (cpu_id + 1U > smp_num_cpus)
+            smp_num_cpus = cpu_id + 1U;
+
+        const char *ctype = adt_getprop(adt, node, "cluster-type", NULL);
+        if (ctype && ctype[0] == 'E' && cpu_id + 1U > smp_num_ecores)
+            smp_num_ecores = cpu_id + 1U;
+
+        u32 clid = 0;
+        if (ADT_GETPROP(adt, node, "cluster-id", &clid) >= 0 && clid < 32U &&
+            !(cluster_mask & BIT(clid))) {
+            cluster_mask |= BIT(clid);
+            smp_num_clusters++;
+        }
     }
 
     /* The boot cpu id never changes once set */
@@ -359,6 +394,9 @@ void smp_start_secondaries(void)
                     msr(TPIDR_EL2, boot_cpu_idx);
                 else
                     msr(TPIDR_EL1, boot_cpu_idx);
+                dc_civac_range(&boot_cpu_idx, sizeof(boot_cpu_idx));
+                dc_civac_range(&boot_cpu_mpidr, sizeof(boot_cpu_mpidr));
+                sysop("dsb sy");
                 break;
             }
         }
@@ -371,6 +409,7 @@ void smp_start_secondaries(void)
     }
 
     spin_table[boot_cpu_idx].mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
+    dc_civac_range(&spin_table[boot_cpu_idx], sizeof(struct spin_table));
 
     for (int i = 0; i < MAX_CPUS; i++) {
         int cpu_node = cpu_nodes[i];
@@ -409,6 +448,10 @@ void smp_start_secondaries(void)
         u8 cluster = FIELD_GET(CPU_REG_CLUSTER, reg);
         u8 die = FIELD_GET(CPU_REG_DIE, reg);
         u32 core_mask = smp_cpu_core_mask(cpu_node, cluster, core);
+
+        cpu_regs[i] = reg;
+        cpu_core_masks[i] = core_mask;
+        cpu_impls[i] = cpu_impl_reg[0];
 
         smp_start_cpu(i, die, cluster, core, core_mask, cpu_impl_reg[0], pmgr_reg + cpu_start_off);
     }
@@ -453,6 +496,47 @@ void smp_stop_secondaries(bool deep_sleep)
         smp_stop_cpu(i, die, cluster, core, core_mask, cpu_impl_reg[0], pmgr_reg + cpu_start_off,
                      deep_sleep);
     }
+}
+
+void smp_mark_dead(int cpu)
+{
+    if (cpu < 0 || cpu >= MAX_CPUS || cpu == boot_cpu_idx)
+        return;
+    spin_table[cpu].flag = 0;
+    spin_table[cpu].target = 0;
+    dc_civac_range(&spin_table[cpu], sizeof(struct spin_table));
+    sysop("dsb sy");
+}
+
+void smp_reset_secondaries(void)
+{
+    for (int i = 0; i < MAX_CPUS; i++)
+        smp_mark_dead(i);
+}
+
+bool smp_start_cpu_id(int index)
+{
+    if (index < 0 || index >= MAX_CPUS || index == boot_cpu_idx || !cpu_core_masks[index])
+        return false;
+
+    u32 reg = cpu_regs[index];
+    u64 impl = cpu_features->m4_locked_sysregs ? 0 : cpu_impls[index];
+
+    return smp_start_cpu(index, FIELD_GET(CPU_REG_DIE, reg), FIELD_GET(CPU_REG_CLUSTER, reg),
+                         FIELD_GET(CPU_REG_CORE, reg), cpu_core_masks[index], impl,
+                         pmgr_reg + cpu_start_off);
+}
+
+void smp_request_cpu_stop(int index)
+{
+    if (index < 0 || index >= MAX_CPUS || index == boot_cpu_idx || !cpu_core_masks[index] ||
+        !pmgr_reg)
+        return;
+
+    u8 die = FIELD_GET(CPU_REG_DIE, cpu_regs[index]);
+    u64 cpu_start_base = pmgr_reg + cpu_start_off + die * PMGR_DIE_OFFSET;
+    write32(cpu_start_base + 0x0, cpu_core_masks[index]);
+    sysop("dsb sy");
 }
 
 void smp_send_ipi(int cpu)
@@ -501,6 +585,8 @@ void smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3)
             sysop("sev");
             smp_send_ipi(cpu);
         }
+        if (spins > 2000000ULL)
+            return;
     }
 }
 
@@ -550,14 +636,37 @@ uint64_t smp_get_mpidr(int cpu)
 
 u64 smp_get_release_addr(int cpu)
 {
-    struct spin_table *target = &spin_table[cpu];
-
     if (cpu >= MAX_CPUS)
         return 0;
+
+    struct spin_table *target = &spin_table[cpu];
 
     target->args[0] = 0;
     target->args[1] = 0;
     target->args[2] = 0;
     target->args[3] = 0;
     return (u64)&target->target;
+}
+
+u32 smp_get_cpu_count(void)
+{
+    return smp_num_cpus;
+}
+
+u32 smp_get_ecore_count(void)
+{
+    return smp_num_ecores;
+}
+
+u32 smp_get_cluster_count(void)
+{
+    return smp_num_clusters;
+}
+
+int smp_get_cpu_node(int cpu)
+{
+    if (cpu < 0 || cpu >= MAX_CPUS)
+        return -1;
+
+    return cpu_nodes[cpu] ? cpu_nodes[cpu] : -1;
 }

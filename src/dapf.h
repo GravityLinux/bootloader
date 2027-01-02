@@ -3,7 +3,9 @@
 #ifndef DAPF_H
 #define DAPF_H
 
-int dapf_init_all(void);
+#include "types.h"
+
+int dapf_init_all(bool aon);
 int dapf_init(const char *path, int index);
 
 #endif

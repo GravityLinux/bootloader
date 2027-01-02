@@ -23,7 +23,10 @@
 /* SPMI bridge register selection and data window. */
 #define TPS_SPMI_REG_SELECT  0x00
 #define TPS_SPMI_REG_DATA    0x20
+#define TPS_SPMI_ACE3_LEN    0x1f
+#define TPS_SPMI_ACE3_DATA   0xa0
 #define TPS_SPMI_SELECT_BUSY BIT(7)
+#define TPS_SPMI_MAX_HPMS    4
 
 struct tps6598x_dev {
     i2c_dev_t *i2c;
@@ -81,6 +84,167 @@ int tps6598x_spmi_reset(spmi_dev_t *spmi, u8 addr)
         mdelay(1);
     }
     return -1;
+}
+
+#define TPS_SPMI_MAX_BUSES 3
+
+struct tps_spmi_bus {
+    spmi_dev_t *spmi;
+    bool ace3;
+    u8 usids[TPS_SPMI_MAX_HPMS];
+    u8 count;
+};
+
+static u8 tps_spmi_open_buses(struct tps_spmi_bus buses[TPS_SPMI_MAX_BUSES])
+{
+    static const char *const bus_paths[TPS_SPMI_MAX_BUSES] = {
+        "/arm-io/nub-spmi-a0",
+        "/arm-io/nub-spmi-a1",
+        "/arm-io/nub-spmi-a2",
+    };
+
+    if (!adt)
+        return 0;
+
+    u8 bus_count = 0;
+    for (u8 b = 0; b < TPS_SPMI_MAX_BUSES; b++) {
+        int spmi_node = adt_path_offset(adt, bus_paths[b]);
+        if (spmi_node < 0)
+            continue;
+
+        spmi_dev_t *spmi = spmi_init(bus_paths[b]);
+        if (!spmi)
+            continue;
+
+        struct tps_spmi_bus *bus = &buses[bus_count];
+        memset(bus, 0, sizeof(*bus));
+        bus->spmi = spmi;
+        bus->ace3 = spmi_is_gen4(spmi);
+
+        int child = spmi_node;
+        ADT_FOREACH_CHILD(adt, child)
+        {
+            const char *name = adt_get_name(adt, child);
+            if (!name || memcmp(name, "hpm", 3) != 0)
+                continue;
+            u32 len = 0;
+            const u8 *reg = adt_getprop(adt, child, "reg", &len);
+            if (!reg || len < 1)
+                continue;
+            u32 hpm_class = 0;
+            if (ADT_GETPROP(adt, child, "hpm-class-type", &hpm_class) >= 0 && hpm_class == 0x0aU)
+                bus->ace3 = true;
+            if (bus->count < TPS_SPMI_MAX_HPMS)
+                bus->usids[bus->count++] = reg[0] & 0x0fU;
+        }
+
+        if (!bus->count) {
+            spmi_shutdown(spmi);
+            continue;
+        }
+        bus_count++;
+    }
+
+    return bus_count;
+}
+
+static bool hpm_spmi_select_page(struct tps_spmi_bus *bus, u8 usid, u8 page)
+{
+    (void)spmi_reg0_write(bus->spmi, usid, page);
+    for (int i = 0; i < 100; i++) {
+        u8 st = 0;
+        if (bus->ace3)
+            (void)spmi_read(bus->spmi, usid, TPS_SPMI_REG_SELECT, &st);
+        else
+            (void)spmi_ext_read(bus->spmi, usid, TPS_SPMI_REG_SELECT, &st, sizeof(st));
+        if (st == page)
+            return true;
+        udelay(1000);
+    }
+    return false;
+}
+
+static void hpm_spmi_write(struct tps_spmi_bus *bus, u8 usid, u8 page, const void *data,
+                           size_t nbytes)
+{
+    u8 ext_reg = bus->ace3 ? TPS_SPMI_ACE3_DATA : TPS_SPMI_REG_DATA;
+    (void)hpm_spmi_select_page(bus, usid, page);
+    (void)spmi_ext_write(bus->spmi, usid, ext_reg, data, nbytes);
+    if (bus->ace3)
+        (void)spmi_reg0_write(bus->spmi, usid, page);
+}
+
+static u32 hpm_spmi_read32(struct tps_spmi_bus *bus, u8 usid, u8 page)
+{
+    (void)hpm_spmi_select_page(bus, usid, page);
+    if (bus->ace3) {
+        u8 len = 0;
+        (void)spmi_read(bus->spmi, usid, TPS_SPMI_ACE3_LEN, &len);
+    }
+    u32 val = 0;
+    (void)spmi_ext_read(bus->spmi, usid, TPS_SPMI_REG_DATA, (u8 *)&val, sizeof(val));
+    return val;
+}
+
+static void hpm_spmi_set_power_state(u8 state, bool send_sleep)
+{
+    struct tps_spmi_bus buses[TPS_SPMI_MAX_BUSES];
+    u8 bus_count = tps_spmi_open_buses(buses);
+    if (!bus_count)
+        return;
+
+    u32 pending[TPS_SPMI_MAX_BUSES] = {0};
+    for (u8 b = 0; b < bus_count; b++) {
+        struct tps_spmi_bus *bus = &buses[b];
+        pending[b] = (1U << bus->count) - 1U;
+        for (u8 i = 0; i < bus->count; i++) {
+            u8 usid = bus->usids[i];
+            (void)spmi_send_wakeup(bus->spmi, usid);
+            udelay(15000);
+            hpm_spmi_write(bus, usid, TPS_REG_DATA1, &state, sizeof(state));
+            hpm_spmi_write(bus, usid, TPS_REG_CMD1, "SSPS", 4);
+        }
+    }
+    for (int t = 0; t < 150; t++) {
+        bool any_pending = false;
+        for (u8 b = 0; b < bus_count; b++) {
+            if (pending[b])
+                any_pending = true;
+        }
+        if (!any_pending)
+            break;
+        udelay(send_sleep ? 1000 : 200);
+        for (u8 b = 0; b < bus_count; b++) {
+            struct tps_spmi_bus *bus = &buses[b];
+            for (u8 i = 0; i < bus->count; i++) {
+                if ((pending[b] & BIT(i)) &&
+                    hpm_spmi_read32(bus, bus->usids[i], TPS_REG_CMD1) == 0U)
+                    pending[b] &= ~BIT(i);
+            }
+        }
+    }
+    if (send_sleep) {
+        for (u8 b = 0; b < bus_count; b++) {
+            struct tps_spmi_bus *bus = &buses[b];
+            for (u8 i = 0; i < bus->count; i++)
+                (void)spmi_send_sleep(bus->spmi, bus->usids[i]);
+        }
+    } else {
+        udelay(5000);
+    }
+
+    for (u8 b = 0; b < bus_count; b++)
+        spmi_shutdown(buses[b].spmi);
+}
+
+void tps6598x_spmi_suspend(void)
+{
+    hpm_spmi_set_power_state(3, true);
+}
+
+void tps6598x_spmi_resume(void)
+{
+    hpm_spmi_set_power_state(0, false);
 }
 
 int tps6598x_command(tps6598x_dev_t *dev, const char *cmd, const u8 *data_in, size_t len_in,

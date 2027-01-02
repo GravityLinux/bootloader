@@ -19,6 +19,10 @@ int tps6598x_powerup(tps6598x_dev_t *dev);
 /* Wait for HPM restart; the caller retains ownership of the SPMI bus. */
 int tps6598x_spmi_reset(spmi_dev_t *spmi, u8 addr);
 
+/* Discover SPMI-A HPMs from ADT and suspend/resume them across sleep. */
+void tps6598x_spmi_suspend(void);
+void tps6598x_spmi_resume(void);
+
 int tps6598x_enter_kis(tps6598x_dev_t *dev);
 int tps6598x_enable_debugusb(void);
 

@@ -29,6 +29,12 @@ struct asc_dev {
     int iop_node;
 };
 
+void asc_mbox_clear_i2a(asc_dev_t *asc)
+{
+    write32(asc->base + ASC_MBOX_I2A_CONTROL, 0x00021100U);
+    sysop("dsb sy");
+}
+
 asc_dev_t *asc_init(const char *path)
 {
     int asc_path[8];

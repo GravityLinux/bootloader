@@ -8,6 +8,8 @@
 #define HAVE_MORECORE 1
 #define HAVE_MMAP     0
 #define MORECORE      sbrk
+#define MSPACES       1
+#define USE_DL_PREFIX 1
 // This is optimal; dlmalloc copes with other users of sbrk/MORECORE gracefully, and heapblock
 // guarantees contiguous returns if called consecutively.
 #define MORECORE_CONTIGUOUS   1
@@ -30,7 +32,7 @@
 
 static void *sbrk(intptr_t inc)
 {
-    if (inc < 0)
+    if (inc < 0 || heapblock_is_runtime())
         return (void *)-1;
 
     return heapblock_alloc(inc);

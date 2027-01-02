@@ -9,6 +9,7 @@
 #include "dapf.h"
 #include "devicetree.h"
 #include "display.h"
+#include "efi_psci.h"
 #include "firmware.h"
 #include "gapf.h"
 #include "iodev.h"
@@ -21,6 +22,7 @@
 #include "memory.h"
 #include "pcie.h"
 #include "pmgr.h"
+#include "s2r.h"
 #include "sep.h"
 #include "sio.h"
 #include "smp.h"
@@ -750,7 +752,8 @@ static int dt_set_cpus(void)
             bail_cleanup("FDT: DT CPU %d MPIDR mismatch: 0x%lx != 0x%lx\n", cpu, dt_mpidr, mpidr);
 
         u64 release_addr = smp_get_release_addr(cpu);
-        if (fdt_setprop_inplace_u64(dt, node, "cpu-release-addr", release_addr))
+        int rel_err = fdt_setprop_inplace_u64(dt, node, "cpu-release-addr", release_addr);
+        if (rel_err && !(efi_psci_supported() && rel_err == -FDT_ERR_NOTFOUND))
             bail_cleanup("FDT: couldn't set cpu-release-addr property\n");
 
         printf("FDT: CPU %d MPIDR=0x%lx release-addr=0x%lx\n", cpu, mpidr, release_addr);
@@ -3530,6 +3533,9 @@ int kboot_prepare_dt(void *fdt)
     if (dt_set_memory())
         return -1;
 
+    if (efi_psci_prepare(dt))
+        bail("FDT: failed to prepare EFI PSCI runtime tables\n");
+
     if (fdt_pack(dt))
         bail("FDT: fdt_pack() failed\n");
 
@@ -3551,13 +3557,18 @@ int kboot_boot(void *kernel)
 
     usb_init();
     pcie_init();
-    dapf_init_all();
+    dapf_init_all(true);
     gapf_disable_all();
+    if (s2r_supported())
+        s2r_save_cold();
 
     printf("Setting SMP mode to WFE...\n");
     smp_set_wfe_mode(true);
     printf("Preparing to boot kernel at %p with fdt at %p\n", kernel, dt);
     logbuf_finalize();
+
+    if (efi_psci_supported())
+        efi_psci_activate();
 
     next_stage.entry = kernel;
     next_stage.args[0] = (u64)dt;

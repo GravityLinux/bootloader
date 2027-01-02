@@ -3,6 +3,7 @@
 // #define DEBUG_IODEV
 
 #include "iodev.h"
+#include "efi_psci.h"
 #include "memory.h"
 #include "string.h"
 
@@ -168,6 +169,9 @@ static void _iodev_console_write_helper(iodev_id_t iod, char prefix, const void 
 
 void iodev_console_write(const void *buf, size_t length)
 {
+    if (efi_psci_is_active())
+        return;
+
     bool do_lock = mmu_active();
 
     if (!do_lock && !is_boot_cpu()) {
