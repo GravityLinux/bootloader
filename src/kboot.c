@@ -3303,11 +3303,12 @@ int kboot_set_uboot(const char *name, const char *value)
     return i;
 }
 
-#define LOGBUF_SIZE SZ_16K
+#define LOGBUF_SIZE (8 * SZ_16K)
 
 struct {
     void *buffer;
     size_t wp;
+    bool wrapped;
 } logbuf;
 
 static bool log_console_iodev_can_write(void *opaque)
@@ -3328,6 +3329,7 @@ static ssize_t log_console_iodev_write(void *opaque, const void *buf, size_t len
     while (remain < len) {
         memcpy(logbuf.buffer + logbuf.wp, buf, remain);
         logbuf.wp = 0;
+        logbuf.wrapped = true;
         wrote += remain;
         buf += remain;
         len -= remain;
@@ -3335,9 +3337,37 @@ static ssize_t log_console_iodev_write(void *opaque, const void *buf, size_t len
     }
     memcpy(logbuf.buffer + logbuf.wp, buf, len);
     wrote += len;
+    if (logbuf.wp + len >= LOGBUF_SIZE)
+        logbuf.wrapped = true;
     logbuf.wp = (logbuf.wp + len) % LOGBUF_SIZE;
 
     return wrote;
+}
+
+static void logbuf_reverse(u8 *buf, size_t len)
+{
+    for (size_t i = 0, j = len; i + 1 < j; i++, j--) {
+        u8 tmp = buf[i];
+        buf[i] = buf[j - 1];
+        buf[j - 1] = tmp;
+    }
+}
+
+static void logbuf_finalize(void)
+{
+    if (!logbuf.buffer)
+        return;
+
+    if (logbuf.wrapped && logbuf.wp > 0 && logbuf.wp < LOGBUF_SIZE) {
+        u8 *buf = logbuf.buffer;
+        logbuf_reverse(buf, logbuf.wp);
+        logbuf_reverse(buf + logbuf.wp, LOGBUF_SIZE - logbuf.wp);
+        logbuf_reverse(buf, LOGBUF_SIZE);
+        logbuf.wp = 0;
+        logbuf.wrapped = false;
+    }
+
+    dc_civac_range(logbuf.buffer, LOGBUF_SIZE);
 }
 
 const struct iodev_ops iodev_log_ops = {
@@ -3369,9 +3399,12 @@ static int dt_setup_mtd_phram(void)
     logbuf.buffer = (void *)top_of_memory_alloc(LOGBUF_SIZE);
     if (!logbuf.buffer)
         bail("FDT: failed to allocate Graviton log buffer\n");
+    memset(logbuf.buffer, 0, LOGBUF_SIZE);
+    logbuf.wp = 0;
+    logbuf.wrapped = false;
 
     snprintf(node_name, sizeof(node_name), "flash@%lx", (u64)logbuf.buffer);
-    node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)logbuf.buffer, SZ_16K);
+    node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)logbuf.buffer, LOGBUF_SIZE);
 
     if (node > 0) {
         int ret = fdt_setprop_string(dt, node, "label", "graviton_stage2.log");
@@ -3524,6 +3557,7 @@ int kboot_boot(void *kernel)
     printf("Setting SMP mode to WFE...\n");
     smp_set_wfe_mode(true);
     printf("Preparing to boot kernel at %p with fdt at %p\n", kernel, dt);
+    logbuf_finalize();
 
     next_stage.entry = kernel;
     next_stage.args[0] = (u64)dt;
