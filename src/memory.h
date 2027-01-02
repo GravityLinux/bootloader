@@ -70,6 +70,7 @@ void dc_civac_range(void *addr, size_t length);
 void dcsw_op_all(u64 op_type);
 
 void mmu_init(void);
+void mmu_resume_primary(void);
 void mmu_init_secondary(int cpu);
 void mmu_shutdown(void);
 void mmu_add_mapping(u64 from, u64 to, size_t size, u8 attribute_index, u64 perms);

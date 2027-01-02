@@ -184,6 +184,8 @@ void hv_start(void *entry, u64 regs[4])
 
     if (hv_sptm_active()) {
         hv_sptm_start_primary();
+        if (hv_sptm_detached())
+            hv_sptm_prepare_detached_entry();
     } else {
         msr(VBAR_EL1, _hv_vectors_start);
         if (gxf_enabled())
@@ -267,6 +269,9 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
     if (cpu_features->cyc_ovrd)
         reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
 
+    msr(SCTLR_EL12, 0x30d00800ULL);
+    sysop("isb");
+
     if (hv_sptm_active()) {
         hv_sptm_init_secondary(smp_id());
     } else {
@@ -330,6 +335,89 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
     hv_started_cpus[cpu] = true;
     __atomic_or_fetch(&hv_cpus_in_guest, BIT(cpu), __ATOMIC_ACQUIRE);
     smp_call4(cpu, hv_enter_secondary, (u64)entry, (u64)hv_secondary_regs[cpu], 0, 0);
+}
+
+void hv_resume_primary_hw(void)
+{
+    struct hv_secondary_info_t *info = &hv_secondary_info;
+
+    msr(VMPIDR_EL2, mrs(MPIDR_EL1));
+    msr(VPIDR_EL2, mrs(MIDR_EL1));
+
+    msr(VTCR_EL2, info->vtcr);
+    msr(VTTBR_EL2, info->vttbr);
+    msr(MDCR_EL2, info->mdcr);
+    msr(MDSCR_EL1, info->mdscr);
+    msr(CPTR_EL2, info->cptr_el2);
+    hv_config_sme(false);
+
+    msr(SYS_IMP_APL_AMX_CTL_EL2, info->amx_ctl);
+    msr(SYS_IMP_APL_APVMKEYLO_EL2, info->apvmkeylo);
+    msr(SYS_IMP_APL_APVMKEYHI_EL2, info->apvmkeyhi);
+    msr(SYS_IMP_APL_APSTS_EL12, info->apsts);
+    msr(ACTLR_EL2, info->actlr_el2);
+    if (cpu_features->actlr_el2)
+        msr(SYS_ACTLR_EL12, info->actlr_el1);
+    else
+        msr(SYS_IMP_APL_ACTLR_EL12, info->actlr_el1);
+    msr(CNTHCTL_EL2, info->cnthctl);
+    if (cpu_features->counter_redirect) {
+        msr(SYS_IMP_APL_AGTCNTRDIR_EL1, info->agt_cnt_rdir_el1);
+        msr(SYS_IMP_APL_AGTCNTRDIR_EL12, info->agt_cnt_rdir_el12);
+    }
+
+    if (cpu_features->cyc_ovrd)
+        reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
+
+    msr(SCTLR_EL12, 0x30d00800ULL);
+    sysop("dsb ishst");
+    sysop("tlbi alle1is");
+    sysop("dsb ish");
+    sysop("isb");
+}
+
+void hv_restore_primary_vectors(void)
+{
+    struct hv_secondary_info_t *info = &hv_secondary_info;
+
+    if (supports_gxf())
+        gxf_init();
+
+    msr(VBAR_EL1, _hv_vectors_start);
+    msr(HCR_EL2, info->hcr);
+    msr(HACR_EL2, info->hacr);
+
+    if (supports_gxf()) {
+        msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
+        if (info->sprr_config & SPRR_CONFIG_EN)
+            msr(SYS_IMP_APL_GXF_CONFIG_EL1, info->gxf_config);
+    }
+
+    if (gxf_enabled())
+        gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
+
+    sysop("isb");
+}
+
+void hv_reset_runtime_state(void)
+{
+    memset(hv_should_exit, 0, sizeof(hv_should_exit));
+    memset(hv_started_cpus, 0, sizeof(hv_started_cpus));
+    if (boot_cpu_idx >= 0 && boot_cpu_idx < MAX_CPUS) {
+        hv_started_cpus[boot_cpu_idx] = true;
+        hv_cpus_in_guest = BIT(boot_cpu_idx);
+    } else {
+        hv_cpus_in_guest = 0;
+    }
+    hv_pinned_cpu = -1;
+    hv_want_cpu = -1;
+    spin_init(&bhl);
+    hv_exc_reset_pcpu();
+}
+
+void hv_unlock_bhl(void)
+{
+    spin_unlock(&bhl);
 }
 
 void hv_exit_cpu(int cpu)
@@ -461,6 +549,10 @@ void hv_set_elr(u64 val)
 
 void hv_arm_tick(bool secondary)
 {
+    if (hv_sptm_detached()) {
+        msr(CNTP_CTL_EL0, 0);
+        return;
+    }
     if (secondary)
         msr(CNTP_TVAL_EL0, hv_secondary_tick_interval);
     else

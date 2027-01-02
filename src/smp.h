@@ -18,6 +18,10 @@ void smp_secondary_prep_el3(void);
 
 void smp_start_secondaries(void);
 void smp_stop_secondaries(bool deep_sleep);
+void smp_reset_secondaries(void);
+void smp_mark_dead(int cpu);
+bool smp_relaunch_secondary(int index);
+void smp_request_cpu_stop(int index);
 
 #define smp_call0(i, f)          smp_call4(i, f, 0, 0, 0, 0)
 #define smp_call1(i, f, a)       smp_call4(i, f, a, 0, 0, 0)

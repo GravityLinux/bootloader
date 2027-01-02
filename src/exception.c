@@ -5,6 +5,7 @@
 #include "aic_regs.h"
 #include "cpu_regs.h"
 #include "gxf.h"
+#include "hv_sptm.h"
 #include "iodev.h"
 #include "memory.h"
 #include "uart.h"
@@ -360,6 +361,8 @@ void exc_sync(u64 *regs)
             break;
         case GUARD_OFF:
         default:
+            if (hv_sptm_detached())
+                hv_sptm_detached_panic(NULL, 0xe1, ec);
             printf("Unhandled exception, rebooting...\n");
             flush_and_reboot();
     }
@@ -477,6 +480,8 @@ void exc_serr(u64 *regs)
         print_regs(regs, 0);
 
     if ((exc_guard & GUARD_TYPE_MASK) == GUARD_OFF) {
+        if (hv_sptm_detached())
+            hv_sptm_detached_panic(NULL, 0xe2, 0);
         printf("Unhandled exception, rebooting...\n");
         flush_and_reboot();
     }

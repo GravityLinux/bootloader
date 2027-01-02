@@ -6,6 +6,7 @@
 #include "dockchannel_uart.h"
 #include "exception.h"
 #include "firmware.h"
+#include "hv_sptm.h"
 #include "smp.h"
 #include "string.h"
 #include "types.h"
@@ -209,16 +210,19 @@ void _start_c(void *boot_args, void *base)
     else
         msr(TPIDR_EL1, cpu_id);
 
-    int ret = uart_init();
-    if (ret < 0) {
-        debug_putc('!');
+    bool ww = (read64(SPTM_WAKE_MAILBOX + SPTM_MBOX_WARM_WAKE) == 1ULL);
+    if (!ww) {
+        int ret = uart_init();
+        if (ret < 0) {
+            debug_putc('!');
+        }
+
+        /* Use Dockchannel as a secondary UART for now and ignore failure */
+        if (should_init_dockchannel_uart())
+            dockchannel_uart_init();
+
+        uart_puts("Initializing");
     }
-
-    /* Use Dockchannel as a secondary UART for now and ignore failure */
-    if (should_init_dockchannel_uart())
-        dockchannel_uart_init();
-
-    uart_puts("Initializing");
     get_device_info();
 
     printf("CPU init (MIDR: 0x%lx smp_id:0x%x)...\n", mrs(MIDR_EL1), smp_id());
@@ -230,22 +234,31 @@ void _start_c(void *boot_args, void *base)
     dump_boot_args(&cur_boot_args);
     printf("\n");
 
-    exception_initialize();
+    if (!(ww && in_el2() && (mrs(HCR_EL2) & HCR_E2H)))
+        exception_initialize();
+    else
+        msr(DAIF, 7 << 6);
     graviton_main();
 }
 
 /* Secondary SMP core boot */
 void _cpu_reset_c(void *stack)
 {
-    if (!is_boot_cpu())
-        uart_puts("RVBAR entry on secondary CPU");
-    else
-        uart_puts("RVBAR entry on primary CPU");
+    if (hv_sptm_detached() && is_boot_cpu())
+        hv_sptm_warm_resume_primary();
 
-    printf("\n  Stack base: %p\n", stack);
-    printf("  MPIDR: 0x%lx\n", mrs(MPIDR_EL1));
+    if (!hv_sptm_detached()) {
+        if (!is_boot_cpu())
+            uart_puts("RVBAR entry on secondary CPU");
+        else
+            uart_puts("RVBAR entry on primary CPU");
+
+        printf("\n  Stack base: %p\n", stack);
+        printf("  MPIDR: 0x%lx\n", mrs(MPIDR_EL1));
+    }
     init_cpu();
-    printf("  Running in EL%lu\n\n", mrs(CurrentEL) >> 2);
+    if (!hv_sptm_detached())
+        printf("  Running in EL%lu\n\n", mrs(CurrentEL) >> 2);
 
     exception_initialize();
 

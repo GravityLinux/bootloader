@@ -12,7 +12,7 @@ from ..adt import load_adt, ADTNode
 from .. import xnutools, shell
 
 from .gdbserver import *
-from .sptm import install_amcc_ctrr_hooks, load_sptm_stack, seed_ctrr_shadows
+from .sptm import install_amcc_ctrr_hooks, load_sptm_stack, seed_ctrr_shadows, setup_detached_sptm
 from .types import *
 from .virtutils import *
 from .virtio import *
@@ -124,7 +124,18 @@ class HV(Reloadable):
         self.adt_alloc_size = 0
         self.sptm_mode = False
         self.trace_domains = False
+        self.detached = False
+        self.drop_on_wake = 0
+        self.resume_trace_secs = 6
+        self.s2r_trace_ranges = []
+        self.s2r_trace_buf_mb = 16
+        self.s2r_trace_on_wake = False
+        self.s2r_trace_smc = False
+        self.wake_mailbox = None
         self.guest_rvbars = {}
+
+    def add_s2r_trace_range(self, ipa, size, write_only=False):
+        self.s2r_trace_ranges.append((ipa, size, bool(write_only)))
 
     def _reloadme(self):
         super()._reloadme()
@@ -1475,7 +1486,8 @@ class HV(Reloadable):
         self.u.msr(VMKEYHI_EL2, 0x697665596F755570)
         self.u.msr(APSTS_EL12, 1)
 
-        self.map_vuart()
+        if not self.detached:
+            self.map_vuart()
 
         # ACTLR depends on the CPU part
         part = MIDR(self.u.mrs(MIDR_EL1)).PART
@@ -1497,6 +1509,11 @@ class HV(Reloadable):
         self.add_tracer(zone, "VUART", TraceMode.RESERVED)
 
     def map_essential(self):
+        if self.detached and self.sptm_mode:
+            # Pure-C Stage-2 hooks (AMCC CTRR, RVBAR, CPUSTART/CPUSTOP, AON_PST_COMMIT)
+            # are installed in EL2 by setup_detached_sptm().
+            return
+
         # Things we always map/take over, for the hypervisor to work
         _pmgr = {}
 
@@ -1514,7 +1531,7 @@ class HV(Reloadable):
         # When the proxy is on the debugusb link there is no ATC PHY to protect
         # and the index would go negative (ie, ATC-3_USB)
         hook_devs = ["UART0"]
-        if self.iodev >= IODEV.USB0:
+        if not self.detached and self.iodev >= IODEV.USB0:
             idx = self.iodev - IODEV.USB0
             hook_devs += [f"ATC{idx}_USB", f"ATC{idx}_USB_AON"]
 
@@ -1679,7 +1696,7 @@ class HV(Reloadable):
         adt_candidates = 0
         adt_removed = 0
 
-        if self.iodev >= IODEV.USB0:
+        if not self.detached and self.iodev >= IODEV.USB0:
             idx = self.iodev - IODEV.USB0
             for prefix in ("/arm-io/dart-usb%d",
                            "/arm-io/atc-phy%d",
@@ -2176,6 +2193,8 @@ class HV(Reloadable):
             nv_mode = self.p.hv_sptm_init(1 if self.trace_domains else 0)
             print(f"Initialized SPTM mode (nv_mode={nv_mode})")
             seed_ctrr_shadows(self)
+            if self.detached:
+                setup_detached_sptm(self)
 
         adt_blob = self.adt.build()
         print(f"Uploading ADT (0x{len(adt_blob):x} bytes)...")
@@ -2218,6 +2237,8 @@ class HV(Reloadable):
                 break
         self.started_cpus[cpu_node.cpu_id] = (getattr(cpu_node, "die_id", 0), cpu_node.cluster_id, cpu_node.cpu_id)
         self.sysreg[cpu_node.cpu_id] = {}
-        self.p.hv_start(entry, *args)
+        self.p.hv_start(entry, *args, no_reply=self.detached)
+        if self.detached:
+            print("Guest is running detached (S2R-capable). USB proxy relinquished.")
 
 from .. import trace
